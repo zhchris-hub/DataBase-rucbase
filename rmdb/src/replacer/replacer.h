@@ -40,5 +40,5 @@ class Replacer {
     virtual void unpin(frame_id_t frame_id) = 0;
 
     /** @return the number of elements in the replacer that can be victimized */
-    virtual size_t Size() = 0;
+    virtual size_t Size() = 0;      //可替换的页面数量
 };

@@ -37,7 +37,7 @@ class LRUReplacer : public Replacer {
 
     void unpin(frame_id_t frame_id);
 
-    size_t Size();
+    size_t Size();     //可替换的页面数量
 
    private:
     std::mutex latch_;                  // 互斥锁
