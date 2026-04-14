@@ -149,7 +149,7 @@ void DiskManager::destroy_file(const std::string &path) {
     }
     if (unlink(path.c_str()) < 0)
     {
-        throw UnixError();
+        throw FileNotFoundError(path);
     }
 }
 
@@ -170,7 +170,7 @@ int DiskManager::open_file(const std::string &path) {
     int fd = open (path.c_str(), O_RDWR, 0600);
     if (fd < 0)
     {
-        throw UnixError();
+        throw FileNotFoundError(path);
     }
     path2fd_[path] = fd;
     fd2path_[fd] = path;
