@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "record/rm.h"
 #include "storage/buffer_pool_manager.h"
+#include "index/ix.h"
 
 #undef private
 
@@ -35,7 +36,6 @@ See the Mulan PSL v2 for more details. */
 #include "gtest/gtest.h"
 #include "replacer/lru_replacer.h"
 #include "storage/disk_manager.h"
-
 const std::string TEST_DB_NAME = "BufferPoolManagerTest_db";  // 以数据库名作为根目录
 const std::string TEST_FILE_NAME = "basic";                   // 测试文件的名字
 const std::string TEST_FILE_NAME_CCUR = "concurrency";        // 测试文件的名字
@@ -660,4 +660,288 @@ TEST(RecordManagerTest, SimpleTest) {
     // clean up
     rm_manager->close_file(file_handle.get());
     rm_manager->destroy_file(filename);
+}
+
+/** ==============================================
+ *  B+树索引测试
+ *  ============================================== */
+
+TEST(IndexTest, BasicInsertAndSearch) {
+    // 创建独立的 DiskManager 和 BufferPoolManager
+    auto disk_manager = std::make_unique<DiskManager>();
+    auto buffer_pool_manager = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager.get());
+    auto ix_manager = std::make_unique<IxManager>(disk_manager.get(), buffer_pool_manager.get());
+
+    std::string filename = "index_test_table";
+    // 定义索引列：单个 int 列
+    std::vector<ColMeta> index_cols = {{
+        .tab_name = filename,
+        .name = "id",
+        .type = TYPE_INT,
+        .len = (int)sizeof(int),
+        .offset = 0,
+        .index = false,
+    }};
+
+    std::string ix_name = ix_manager->get_index_name(filename, index_cols);
+
+    // 清理可能残留的索引文件
+    if (disk_manager->is_file(ix_name)) {
+        disk_manager->destroy_file(ix_name);
+    }
+
+    // 创建索引文件并打开
+    ix_manager->create_index(filename, index_cols);
+    auto ih = ix_manager->open_index(filename, index_cols);
+
+    int num_keys = 100;
+
+    // ========== 测试1: 顺序插入 ==========
+    std::cout << "[IndexTest] Inserting " << num_keys << " keys..." << std::endl;
+    for (int i = 0; i < num_keys; i++) {
+        int key = i;
+        Rid rid = {.page_no = i, .slot_no = i};
+        ih->insert_entry((const char *)&key, rid, nullptr);
+    }
+    std::cout << "[IndexTest] Insert done." << std::endl;
+
+    // ========== 测试2: 逐个查找，验证每个 key 都能找到 ==========
+    std::cout << "[IndexTest] Searching all keys..." << std::endl;
+    for (int i = 0; i < num_keys; i++) {
+        int key = i;
+        std::vector<Rid> result;
+        bool found = ih->get_value((const char *)&key, &result, nullptr);
+        ASSERT_TRUE(found) << "Key " << i << " not found!";
+        ASSERT_EQ(result.size(), 1);
+        EXPECT_EQ(result[0].page_no, i);
+        EXPECT_EQ(result[0].slot_no, i);
+    }
+    std::cout << "[IndexTest] Search done." << std::endl;
+
+    // ========== 测试3: 查找不存在的 key ==========
+    {
+        int key = num_keys + 100;
+        std::vector<Rid> result;
+        bool found = ih->get_value((const char *)&key, &result, nullptr);
+        EXPECT_FALSE(found) << "Should not find key " << key;
+    }
+
+    // ========== 测试4: lower_bound / upper_bound 范围扫描 ==========
+    std::cout << "[IndexTest] Testing scan [10, 20)..." << std::endl;
+    {
+        int lower_key = 10;
+        int upper_key = 20;
+        Iid lower_iid = ih->lower_bound((const char *)&lower_key);
+        Iid upper_iid = ih->lower_bound((const char *)&upper_key);
+
+        IxScan scan(ih.get(), lower_iid, upper_iid, buffer_pool_manager.get());
+        int count = 0;
+        int expected_key = lower_key;
+        while (!scan.is_end()) {
+            Rid rid = scan.rid();
+            EXPECT_EQ(rid.page_no, expected_key) << "Scan mismatch at key " << expected_key;
+            expected_key++;
+            count++;
+            scan.next();
+        }
+        EXPECT_EQ(count, 10) << "Scan [10, 20) should return 10 entries";
+    }
+    std::cout << "[IndexTest] Scan done." << std::endl;
+
+    // ========== 测试5: 全表扫描 ==========
+    std::cout << "[IndexTest] Testing full scan..." << std::endl;
+    {
+        Iid begin = ih->leaf_begin();
+        Iid end = ih->leaf_end();
+        IxScan scan(ih.get(), begin, end, buffer_pool_manager.get());
+        int count = 0;
+        int expected_key = 0;
+        while (!scan.is_end()) {
+            Rid rid = scan.rid();
+            EXPECT_EQ(rid.page_no, expected_key);
+            expected_key++;
+            count++;
+            scan.next();
+        }
+        EXPECT_EQ(count, num_keys) << "Full scan should return " << num_keys << " entries";
+    }
+    std::cout << "[IndexTest] Full scan done." << std::endl;
+
+    // ========== 测试6: 删除部分 key ==========
+    std::cout << "[IndexTest] Deleting even keys..." << std::endl;
+    for (int i = 0; i < num_keys; i += 2) {
+        int key = i;
+        bool deleted = ih->delete_entry((const char *)&key, nullptr);
+        ASSERT_TRUE(deleted) << "Failed to delete key " << i;
+    }
+    std::cout << "[IndexTest] Delete done." << std::endl;
+
+    // ========== 测试7: 验证删除后的查找 ==========
+    std::cout << "[IndexTest] Verifying after deletion..." << std::endl;
+    for (int i = 0; i < num_keys; i++) {
+        int key = i;
+        std::vector<Rid> result;
+        bool found = ih->get_value((const char *)&key, &result, nullptr);
+        if (i % 2 == 0) {
+            EXPECT_FALSE(found) << "Key " << i << " should have been deleted";
+        } else {
+            EXPECT_TRUE(found) << "Key " << i << " should still exist";
+        }
+    }
+
+    // ========== 测试8: 删除后全表扫描，应该只剩奇数 key ==========
+    {
+        Iid begin = ih->leaf_begin();
+        Iid end = ih->leaf_end();
+        IxScan scan(ih.get(), begin, end, buffer_pool_manager.get());
+        int count = 0;
+        while (!scan.is_end()) {
+            Rid rid = scan.rid();
+            EXPECT_EQ(rid.page_no % 2, 1) << "After deleting evens, found even key";
+            count++;
+            scan.next();
+        }
+        EXPECT_EQ(count, num_keys / 2) << "Should have " << num_keys / 2 << " odd keys left";
+    }
+    std::cout << "[IndexTest] All checks passed!" << std::endl;
+
+    // 清理
+    ix_manager->close_index(ih.get());
+    ix_manager->destroy_index(filename, index_cols);
+}
+
+TEST(IndexTest, ReverseInsert) {
+    auto disk_manager = std::make_unique<DiskManager>();
+    auto buffer_pool_manager = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager.get());
+    auto ix_manager = std::make_unique<IxManager>(disk_manager.get(), buffer_pool_manager.get());
+
+    std::string filename = "index_test_reverse";
+    std::vector<ColMeta> index_cols = {{
+        .tab_name = filename,
+        .name = "id",
+        .type = TYPE_INT,
+        .len = (int)sizeof(int),
+        .offset = 0,
+        .index = false,
+    }};
+
+    std::string ix_name = ix_manager->get_index_name(filename, index_cols);
+    if (disk_manager->is_file(ix_name)) {
+        disk_manager->destroy_file(ix_name);
+    }
+
+    ix_manager->create_index(filename, index_cols);
+    auto ih = ix_manager->open_index(filename, index_cols);
+
+    int num_keys = 200;
+
+    // 逆序插入
+    std::cout << "[IndexTest] Reverse inserting " << num_keys << " keys..." << std::endl;
+    for (int i = num_keys - 1; i >= 0; i--) {
+        int key = i;
+        Rid rid = {.page_no = i, .slot_no = i};
+        ih->insert_entry((const char *)&key, rid, nullptr);
+    }
+
+    // 全表扫描，验证顺序
+    Iid begin = ih->leaf_begin();
+    Iid end = ih->leaf_end();
+    IxScan scan(ih.get(), begin, end, buffer_pool_manager.get());
+    int count = 0;
+    int expected = 0;
+    while (!scan.is_end()) {
+        Rid rid = scan.rid();
+        EXPECT_EQ(rid.page_no, expected) << "Reverse insert: order mismatch at position " << count;
+        expected++;
+        count++;
+        scan.next();
+    }
+    EXPECT_EQ(count, num_keys);
+    std::cout << "[IndexTest] Reverse insert test passed!" << std::endl;
+
+    ix_manager->close_index(ih.get());
+    ix_manager->destroy_index(filename, index_cols);
+}
+
+TEST(IndexTest, RandomInsertDeleteSearch) {
+    srand((unsigned)time(nullptr));
+    auto disk_manager = std::make_unique<DiskManager>();
+    auto buffer_pool_manager = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager.get());
+    auto ix_manager = std::make_unique<IxManager>(disk_manager.get(), buffer_pool_manager.get());
+
+    std::string filename = "index_test_random";
+    std::vector<ColMeta> index_cols = {{
+        .tab_name = filename,
+        .name = "id",
+        .type = TYPE_INT,
+        .len = (int)sizeof(int),
+        .offset = 0,
+        .index = false,
+    }};
+
+    std::string ix_name = ix_manager->get_index_name(filename, index_cols);
+    if (disk_manager->is_file(ix_name)) {
+        disk_manager->destroy_file(ix_name);
+    }
+
+    ix_manager->create_index(filename, index_cols);
+    auto ih = ix_manager->open_index(filename, index_cols);
+
+    // 用 set 记录当前索引中的 key
+    std::set<int> keys_in_index;
+    int num_rounds = 500;
+
+    std::cout << "[IndexTest] Random insert/delete " << num_rounds << " rounds..." << std::endl;
+    for (int round = 0; round < num_rounds; round++) {
+        double dice = rand() * 1.0 / RAND_MAX;
+        double insert_prob = 1.0 - keys_in_index.size() / 300.0;
+
+        if (keys_in_index.empty() || dice < insert_prob) {
+            // 插入一个随机 key
+            int key = rand() % 10000;
+            if (keys_in_index.count(key) == 0) {
+                Rid rid = {.page_no = key, .slot_no = key};
+                ih->insert_entry((const char *)&key, rid, nullptr);
+                keys_in_index.insert(key);
+            }
+        } else {
+            // 随机删除一个已有 key
+            int idx = rand() % keys_in_index.size();
+            auto it = keys_in_index.begin();
+            std::advance(it, idx);
+            int key = *it;
+            bool deleted = ih->delete_entry((const char *)&key, nullptr);
+            ASSERT_TRUE(deleted) << "Failed to delete key " << key;
+            keys_in_index.erase(it);
+        }
+    }
+
+    // 验证：索引中的所有 key 都能找到
+    for (int key : keys_in_index) {
+        std::vector<Rid> result;
+        bool found = ih->get_value((const char *)&key, &result, nullptr);
+        ASSERT_TRUE(found) << "Key " << key << " should exist but not found";
+        ASSERT_EQ(result.size(), 1);
+        EXPECT_EQ(result[0].page_no, key);
+    }
+
+    // 全表扫描，验证数量和有序性
+    Iid begin = ih->leaf_begin();
+    Iid end = ih->leaf_end();
+    IxScan scan(ih.get(), begin, end, buffer_pool_manager.get());
+    int count = 0;
+    int prev_key = -1;
+    while (!scan.is_end()) {
+        Iid cur_iid = scan.iid();
+        Rid rid = ih->get_rid(cur_iid);
+        EXPECT_GT(rid.page_no, prev_key) << "Scan not in order at position " << count;
+        prev_key = rid.page_no;
+        count++;
+        scan.next();
+    }
+    EXPECT_EQ(count, (int)keys_in_index.size()) << "Scan count mismatch";
+    std::cout << "[IndexTest] Random test passed! " << keys_in_index.size() << " keys in index." << std::endl;
+
+    ix_manager->close_index(ih.get());
+    ix_manager->destroy_index(filename, index_cols);
 }
