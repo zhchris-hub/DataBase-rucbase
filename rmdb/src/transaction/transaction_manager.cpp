@@ -27,8 +27,13 @@ Transaction * TransactionManager::begin(Transaction* txn, LogManager* log_manage
     // 3. 把开始事务加入到全局事务表中
     // 4. 返回当前事务指针
     // 如果需要支持MVCC请在上述过程中添加代码
-    
-    return nullptr;
+    if(txn == nullptr) {
+        txn = new Transaction(next_txn_id_++);
+    }
+    txn->set_state(TransactionState::GROWING);
+    std::unique_lock<std::mutex> lock(latch_);
+    txn_map[txn->get_transaction_id()] = txn;
+    return txn;
 }
 
 /**
@@ -44,7 +49,16 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 4. 把事务日志刷入磁盘中
     // 5. 更新事务状态
     // 如果需要支持MVCC请在上述过程中添加代码
-
+    auto lock_set = *txn->get_lock_set();
+    for(auto &lock_data_id : lock_set)
+    {
+        lock_manager_->unlock(txn, lock_data_id);
+    }
+    //清空资源
+    txn->get_lock_set()->clear();
+    txn->get_write_set()->clear();
+    //更新状态
+    txn->set_state(TransactionState::COMMITTED);
 }
 
 /**
@@ -60,5 +74,32 @@ void TransactionManager::abort(Transaction * txn, LogManager *log_manager) {
     // 4. 把事务日志刷入磁盘中
     // 5. 更新事务状态
     // 如果需要支持MVCC请在上述过程中添加代码
-    
+    auto write_set = txn->get_write_set();
+    while(!write_set->empty())
+    {
+        auto &item = write_set->back();
+        auto fh = sm_manager_->fhs_.at(item->GetTableName()).get();
+        if(item->GetWriteType() == WType::INSERT_TUPLE)
+        {
+            fh->delete_record(item->GetRid(), nullptr);
+            // TODO: 回滚索引 - 删除对应的索引条目
+        }else if(item->GetWriteType() == WType::DELETE_TUPLE)
+        {
+            fh->insert_record(item->GetRid(), item->GetRecord().data);
+            // TODO: 回滚索引 - 重新插入对应的索引条目
+        }else if(item->GetWriteType() == WType::UPDATE_TUPLE)
+        {
+            fh->update_record(item->GetRid(), item->GetRecord().data, nullptr);
+            // TODO: 回滚索引 - 删除新值索引条目，插入旧值索引条目
+        }
+        write_set->pop_back();
+    }
+    auto lock_set = *txn->get_lock_set();
+    for(auto &lock_data_id : lock_set)
+    {
+        lock_manager_->unlock(txn, lock_data_id);
+    }
+    txn->get_lock_set()->clear();
+    txn->get_write_set()->clear();
+    txn->set_state(TransactionState::ABORTED);
 }
