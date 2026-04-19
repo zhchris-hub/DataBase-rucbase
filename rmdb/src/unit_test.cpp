@@ -15,6 +15,14 @@ See the Mulan PSL v2 for more details. */
 #include "record/rm.h"
 #include "storage/buffer_pool_manager.h"
 #include "index/ix.h"
+#include "system/sm.h"
+#include "execution/executor_insert.h"
+#include "execution/executor_delete.h"
+#include "execution/executor_update.h"
+#include "execution/executor_seq_scan.h"
+#include "transaction/transaction.h"
+#include "transaction/concurrency/lock_manager.h"
+#include "recovery/log_manager.h"
 
 #undef private
 
@@ -944,4 +952,876 @@ TEST(IndexTest, RandomInsertDeleteSearch) {
 
     ix_manager->close_index(ih.get());
     ix_manager->destroy_index(filename, index_cols);
+}
+
+/** ==============================================
+ *  记录层增强测试
+ *  ============================================== */
+
+// 测试1: 模拟SQL链路 — 用已知的结构化数据插入，然后扫描验证
+TEST(RecordManagerTest, SQLStyleInsertAndScan) {
+    auto disk_manager_ = std::make_unique<DiskManager>();
+    auto bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager_.get());
+    auto rm_ = std::make_unique<RmManager>(disk_manager_.get(), bpm_.get());
+
+    std::string filename = "sql_style_test";
+    if (disk_manager_->is_file(filename)) disk_manager_->destroy_file(filename);
+
+    // 模拟 CREATE TABLE t1 (id INT, score FLOAT) → record_size = 8
+    int record_size = sizeof(int) + sizeof(float);
+    rm_->create_file(filename, record_size);
+    auto fh = rm_->open_file(filename);
+
+    EXPECT_EQ(fh->file_hdr_.num_pages, 1);
+    EXPECT_EQ(fh->file_hdr_.first_free_page_no, RM_NO_PAGE);
+
+    // 模拟 INSERT
+    struct Row { int id; float score; };
+    std::vector<Row> rows = {{1, 95.5f}, {2, 88.0f}, {3, 76.5f}};
+    std::vector<Rid> rids;
+    for (auto &row : rows) {
+        char buf[8];
+        memcpy(buf, &row.id, sizeof(int));
+        memcpy(buf + sizeof(int), &row.score, sizeof(float));
+        Rid rid = fh->insert_record(buf, nullptr);
+        rids.push_back(rid);
+        std::cout << "[SQLStyle] Inserted (id=" << row.id << ") at page=" << rid.page_no
+                  << " slot=" << rid.slot_no << std::endl;
+    }
+    EXPECT_GE(fh->file_hdr_.num_pages, 2);
+
+    // 模拟 SELECT * FROM t1
+    int scan_count = 0;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) {
+        auto rec = fh->get_record(scan.rid(), nullptr);
+        int id; float score;
+        memcpy(&id, rec->data, sizeof(int));
+        memcpy(&score, rec->data + sizeof(int), sizeof(float));
+        std::cout << "[SQLStyle] Scanned (id=" << id << ", score=" << score << ")" << std::endl;
+        bool found = false;
+        for (auto &row : rows) { if (row.id == id) { EXPECT_FLOAT_EQ(row.score, score); found = true; break; } }
+        EXPECT_TRUE(found) << "Scanned id=" << id << " not in original data";
+        scan_count++;
+    }
+    EXPECT_EQ(scan_count, (int)rows.size());
+    std::cout << "[SQLStyle] Total scanned: " << scan_count << ". PASS!" << std::endl;
+
+    rm_->close_file(fh.get());
+    rm_->destroy_file(filename);
+}
+
+// 测试2: 插入直到页面满，验证多页分配和空闲页链表
+TEST(RecordManagerTest, PageFullAndMultiPage) {
+    auto disk_manager_ = std::make_unique<DiskManager>();
+    auto bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager_.get());
+    auto rm_ = std::make_unique<RmManager>(disk_manager_.get(), bpm_.get());
+
+    std::string filename = "page_full_test";
+    if (disk_manager_->is_file(filename)) disk_manager_->destroy_file(filename);
+
+    int record_size = 64;
+    rm_->create_file(filename, record_size);
+    auto fh = rm_->open_file(filename);
+    int rpp = fh->file_hdr_.num_records_per_page;
+    std::cout << "[PageFull] records_per_page = " << rpp << std::endl;
+    ASSERT_GT(rpp, 0);
+
+    // 插入 2.5 页的记录
+    int total = rpp * 2 + rpp / 2;
+    std::vector<Rid> rids;
+    char buf[64];
+    for (int i = 0; i < total; i++) {
+        memset(buf, 0, 64);
+        memcpy(buf, &i, sizeof(int));
+        rids.push_back(fh->insert_record(buf, nullptr));
+    }
+    EXPECT_GE(fh->file_hdr_.num_pages, 4);
+
+    // 扫描验证
+    std::set<int> scanned;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) {
+        auto rec = fh->get_record(scan.rid(), nullptr);
+        int id; memcpy(&id, rec->data, sizeof(int));
+        scanned.insert(id);
+    }
+    EXPECT_EQ((int)scanned.size(), total);
+
+    // 删除第一页所有记录
+    for (int i = 0; i < rpp; i++) fh->delete_record(rids[i], nullptr);
+    int after_del = 0;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) after_del++;
+    EXPECT_EQ(after_del, total - rpp);
+
+    // 再插入，应该复用空闲页
+    int old_pages = fh->file_hdr_.num_pages;
+    for (int i = 0; i < rpp / 2; i++) {
+        int val = 9000 + i;
+        memset(buf, 0, 64);
+        memcpy(buf, &val, sizeof(int));
+        fh->insert_record(buf, nullptr);
+    }
+    EXPECT_EQ(fh->file_hdr_.num_pages, old_pages) << "Should reuse freed page";
+    std::cout << "[PageFull] Multi-page + free page reuse verified. PASS!" << std::endl;
+
+    rm_->close_file(fh.get());
+    rm_->destroy_file(filename);
+}
+
+// 测试3: 持久化 — 插入 → close → reopen → 扫描验证
+TEST(RecordManagerTest, PersistenceAfterReopen) {
+    auto disk_manager_ = std::make_unique<DiskManager>();
+    auto bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager_.get());
+    auto rm_ = std::make_unique<RmManager>(disk_manager_.get(), bpm_.get());
+
+    std::string filename = "persist_test";
+    if (disk_manager_->is_file(filename)) disk_manager_->destroy_file(filename);
+
+    int record_size = 32;
+    rm_->create_file(filename, record_size);
+    auto fh = rm_->open_file(filename);
+
+    int N = 50;
+    char buf[32];
+    for (int i = 0; i < N; i++) {
+        memset(buf, 0, 32);
+        memcpy(buf, &i, sizeof(int));
+        fh->insert_record(buf, nullptr);
+    }
+    rm_->close_file(fh.get());
+    fh.reset();
+
+    // 重新打开
+    fh = rm_->open_file(filename);
+    std::set<int> found;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) {
+        auto rec = fh->get_record(scan.rid(), nullptr);
+        int id; memcpy(&id, rec->data, sizeof(int));
+        found.insert(id);
+    }
+    EXPECT_EQ((int)found.size(), N);
+    for (int i = 0; i < N; i++) EXPECT_TRUE(found.count(i)) << "Missing id=" << i;
+    std::cout << "[Persistence] " << N << " records survived close/reopen. PASS!" << std::endl;
+
+    rm_->close_file(fh.get());
+    rm_->destroy_file(filename);
+}
+
+// 测试4: 删除+更新+再插入+扫描
+TEST(RecordManagerTest, DeleteUpdateScanIntegration) {
+    auto disk_manager_ = std::make_unique<DiskManager>();
+    auto bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager_.get());
+    auto rm_ = std::make_unique<RmManager>(disk_manager_.get(), bpm_.get());
+
+    std::string filename = "del_upd_test";
+    if (disk_manager_->is_file(filename)) disk_manager_->destroy_file(filename);
+
+    int rs = (int)sizeof(int);
+    rm_->create_file(filename, rs);
+    auto fh = rm_->open_file(filename);
+
+    // 插入0..9
+    std::vector<Rid> rids;
+    for (int i = 0; i < 10; i++) {
+        char b[4]; memcpy(b, &i, 4);
+        rids.push_back(fh->insert_record(b, nullptr));
+    }
+    // 删除偶数
+    for (int i = 0; i < 10; i += 2) fh->delete_record(rids[i], nullptr);
+
+    std::set<int> remaining;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) {
+        auto rec = fh->get_record(scan.rid(), nullptr);
+        int v; memcpy(&v, rec->data, 4); remaining.insert(v);
+    }
+    EXPECT_EQ(remaining.size(), 5u);
+    for (int i = 1; i < 10; i += 2) EXPECT_TRUE(remaining.count(i));
+
+    // 更新 1→100, 3→300, 5→500
+    for (int i = 1; i < 6; i += 2) {
+        int nv = i * 100; char b[4]; memcpy(b, &nv, 4);
+        fh->update_record(rids[i], b, nullptr);
+    }
+    // 再插入3条
+    for (int i = 20; i < 23; i++) {
+        char b[4]; memcpy(b, &i, 4);
+        fh->insert_record(b, nullptr);
+    }
+
+    std::set<int> final_vals;
+    for (RmScan scan(fh.get()); !scan.is_end(); scan.next()) {
+        auto rec = fh->get_record(scan.rid(), nullptr);
+        int v; memcpy(&v, rec->data, 4); final_vals.insert(v);
+    }
+    EXPECT_EQ(final_vals.size(), 8u);
+    for (int x : {100, 300, 500, 7, 9, 20, 21, 22}) {
+        EXPECT_TRUE(final_vals.count(x)) << "Missing value " << x;
+    }
+    std::cout << "[DelUpdScan] Delete+Update+Re-insert+Scan verified. PASS!" << std::endl;
+
+    rm_->close_file(fh.get());
+    rm_->destroy_file(filename);
+}
+
+/** ==============================================
+ *  索引层增强测试
+ *  ============================================== */
+
+// 大规模插入+删除一致性
+TEST(IndexTest, LargeScaleConsistency) {
+    auto disk_manager_ = std::make_unique<DiskManager>();
+    auto bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, disk_manager_.get());
+    auto ix_mgr = std::make_unique<IxManager>(disk_manager_.get(), bpm_.get());
+
+    std::string filename = "index_test_large";
+    std::vector<ColMeta> index_cols = {{
+        .tab_name = filename, .name = "id", .type = TYPE_INT,
+        .len = (int)sizeof(int), .offset = 0, .index = false,
+    }};
+
+    std::string ix_name = ix_mgr->get_index_name(filename, index_cols);
+    if (disk_manager_->is_file(ix_name)) disk_manager_->destroy_file(ix_name);
+
+    ix_mgr->create_index(filename, index_cols);
+    auto ih = ix_mgr->open_index(filename, index_cols);
+
+    int N = 1000;
+    for (int i = 0; i < N; i++) {
+        Rid rid = {.page_no = i, .slot_no = 0};
+        ih->insert_entry((const char *)&i, rid, nullptr);
+    }
+    // 删除偶数
+    for (int i = 0; i < N; i += 2) {
+        bool ok = ih->delete_entry((const char *)&i, nullptr);
+        ASSERT_TRUE(ok) << "Failed to delete " << i;
+    }
+
+    // 扫描验证
+    Iid begin = ih->leaf_begin();
+    Iid end = ih->leaf_end();
+    IxScan scan(ih.get(), begin, end, bpm_.get());
+    int count = 0, prev = -1;
+    while (!scan.is_end()) {
+        Rid rid = scan.rid();
+        EXPECT_EQ(rid.page_no % 2, 1);
+        EXPECT_GT(rid.page_no, prev);
+        prev = rid.page_no;
+        count++;
+        scan.next();
+    }
+    EXPECT_EQ(count, N / 2);
+
+    // 精确查找
+    for (int i = 1; i < N; i += 2) {
+        std::vector<Rid> result;
+        ASSERT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+    std::cout << "[LargeScale] 1000 insert, 500 delete, scan+search verified. PASS!" << std::endl;
+
+    ix_mgr->close_index(ih.get());
+    ix_mgr->destroy_index(filename, index_cols);
+}
+
+// ==================== 系统层 + 执行层 综合测试 ====================
+
+class SystemExecTest : public ::testing::Test {
+protected:
+    std::unique_ptr<DiskManager> dm_;
+    std::unique_ptr<BufferPoolManager> bpm_;
+    std::unique_ptr<RmManager> rm_mgr_;
+    std::unique_ptr<IxManager> ix_mgr_;
+    std::unique_ptr<SmManager> sm_mgr_;
+    std::unique_ptr<LockManager> lock_mgr_;
+    std::unique_ptr<LogManager> log_mgr_;
+    Transaction *txn_;
+    Context *ctx_;
+    std::string db_name_ = "test_sys_exec_db";
+
+    void SetUp() override {
+        // 清理旧目录
+        std::string cmd = "rm -rf " + db_name_;
+        system(cmd.c_str());
+
+        dm_ = std::make_unique<DiskManager>();
+        bpm_ = std::make_unique<BufferPoolManager>(BUFFER_POOL_SIZE, dm_.get());
+        rm_mgr_ = std::make_unique<RmManager>(dm_.get(), bpm_.get());
+        ix_mgr_ = std::make_unique<IxManager>(dm_.get(), bpm_.get());
+        sm_mgr_ = std::make_unique<SmManager>(dm_.get(), bpm_.get(), rm_mgr_.get(), ix_mgr_.get());
+        lock_mgr_ = std::make_unique<LockManager>();
+        log_mgr_ = std::make_unique<LogManager>(dm_.get());
+
+        txn_ = new Transaction(0);
+        ctx_ = new Context(lock_mgr_.get(), log_mgr_.get(), txn_);
+
+        sm_mgr_->create_db(db_name_);
+        sm_mgr_->open_db(db_name_);
+    }
+
+    void TearDown() override {
+        sm_mgr_->close_db();
+        delete ctx_;
+        delete txn_;
+        std::string cmd = "rm -rf " + db_name_;
+        system(cmd.c_str());
+    }
+
+    // 辅助函数：创建 Value
+    Value make_int(int v) {
+        Value val;
+        val.set_int(v);
+        return val;
+    }
+    Value make_float(float v) {
+        Value val;
+        val.set_float(v);
+        return val;
+    }
+    Value make_string(const std::string &s) {
+        Value val;
+        val.set_str(s);
+        return val;
+    }
+
+    // 辅助函数：构造条件
+    Condition make_cond(const std::string &tab, const std::string &col, CompOp op, Value val) {
+        Condition cond;
+        cond.lhs_col = {tab, col};
+        cond.op = op;
+        cond.is_rhs_val = true;
+        cond.rhs_val = val;
+        cond.rhs_val.init_raw(val.type == TYPE_STRING ? 20 : 4);
+        return cond;
+    }
+
+    // 辅助函数：用SeqScan收集所有记录
+    int count_records(const std::string &tab_name, std::vector<Condition> conds = {}) {
+        auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), tab_name, conds, ctx_);
+        scan->beginTuple();
+        int count = 0;
+        while (!scan->is_end()) {
+            scan->Next();
+            count++;
+            scan->nextTuple();
+        }
+        return count;
+    }
+};
+
+// ========== 系统层测试 ==========
+
+// 测试1：创建表 + 元数据验证
+TEST_F(SystemExecTest, CreateTableBasic) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"name", TYPE_STRING, 20},
+        {"score", TYPE_FLOAT, 4}
+    };
+    sm_mgr_->create_table("students", col_defs, ctx_);
+
+    // 验证表存在
+    EXPECT_TRUE(sm_mgr_->db_.is_table("students"));
+    // 验证文件句柄已注册
+    EXPECT_NE(sm_mgr_->fhs_.find("students"), sm_mgr_->fhs_.end());
+    // 验证列信息
+    auto &tab = sm_mgr_->db_.get_table("students");
+    EXPECT_EQ(tab.cols.size(), 3);
+    EXPECT_EQ(tab.cols[0].name, "id");
+    EXPECT_EQ(tab.cols[0].type, TYPE_INT);
+    EXPECT_EQ(tab.cols[1].name, "name");
+    EXPECT_EQ(tab.cols[1].type, TYPE_STRING);
+    EXPECT_EQ(tab.cols[1].len, 20);
+    EXPECT_EQ(tab.cols[2].name, "score");
+    EXPECT_EQ(tab.cols[2].type, TYPE_FLOAT);
+    // 验证 offset 正确
+    EXPECT_EQ(tab.cols[0].offset, 0);
+    EXPECT_EQ(tab.cols[1].offset, 4);
+    EXPECT_EQ(tab.cols[2].offset, 24);
+
+    std::cout << "[CreateTableBasic] PASS!" << std::endl;
+}
+
+// 测试2：重复创建表应抛异常
+TEST_F(SystemExecTest, CreateDuplicateTable) {
+    std::vector<ColDef> col_defs = {{"id", TYPE_INT, 4}};
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    EXPECT_THROW(sm_mgr_->create_table("t1", col_defs, ctx_), TableExistsError);
+    std::cout << "[CreateDuplicateTable] PASS!" << std::endl;
+}
+
+// 测试3：删除表
+TEST_F(SystemExecTest, DropTable) {
+    std::vector<ColDef> col_defs = {{"id", TYPE_INT, 4}};
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t1"));
+
+    sm_mgr_->drop_table("t1", ctx_);
+    EXPECT_FALSE(sm_mgr_->db_.is_table("t1"));
+    EXPECT_EQ(sm_mgr_->fhs_.find("t1"), sm_mgr_->fhs_.end());
+
+    // 删除不存在的表应抛异常
+    EXPECT_THROW(sm_mgr_->drop_table("t1", ctx_), TableNotFoundError);
+    std::cout << "[DropTable] PASS!" << std::endl;
+}
+
+// 测试4：创建索引 + 删除索引
+TEST_F(SystemExecTest, CreateDropIndex) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"age", TYPE_INT, 4}
+    };
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+
+    // 创建索引
+    sm_mgr_->create_index("t1", {"id"}, ctx_);
+    auto &tab = sm_mgr_->db_.get_table("t1");
+    EXPECT_TRUE(tab.is_index({"id"}));
+    auto ix_name = ix_mgr_->get_index_name("t1", tab.indexes[0].cols);
+    EXPECT_NE(sm_mgr_->ihs_.find(ix_name), sm_mgr_->ihs_.end());
+
+    // 重复创建应抛异常
+    EXPECT_THROW(sm_mgr_->create_index("t1", {"id"}, ctx_), IndexExistsError);
+
+    // 创建第二个索引
+    sm_mgr_->create_index("t1", {"age"}, ctx_);
+    EXPECT_TRUE(tab.is_index({"age"}));
+    EXPECT_EQ(tab.indexes.size(), 2);
+
+    // 删除第一个索引
+    sm_mgr_->drop_index("t1", {"id"}, ctx_);
+    EXPECT_FALSE(tab.is_index({"id"}));
+    EXPECT_TRUE(tab.is_index({"age"}));
+    EXPECT_EQ(tab.indexes.size(), 1);
+
+    // 删除不存在的索引应抛异常
+    EXPECT_THROW(sm_mgr_->drop_index("t1", {"id"}, ctx_), IndexNotFoundError);
+
+    std::cout << "[CreateDropIndex] PASS!" << std::endl;
+}
+
+// 测试5：drop_table 连带删除索引
+TEST_F(SystemExecTest, DropTableWithIndexes) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"age", TYPE_INT, 4}
+    };
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    sm_mgr_->create_index("t1", {"id"}, ctx_);
+    sm_mgr_->create_index("t1", {"age"}, ctx_);
+
+    auto &tab = sm_mgr_->db_.get_table("t1");
+    auto ix_name1 = ix_mgr_->get_index_name("t1", tab.indexes[0].cols);
+    auto ix_name2 = ix_mgr_->get_index_name("t1", tab.indexes[1].cols);
+
+    sm_mgr_->drop_table("t1", ctx_);
+
+    EXPECT_FALSE(sm_mgr_->db_.is_table("t1"));
+    EXPECT_EQ(sm_mgr_->fhs_.find("t1"), sm_mgr_->fhs_.end());
+    EXPECT_EQ(sm_mgr_->ihs_.find(ix_name1), sm_mgr_->ihs_.end());
+    EXPECT_EQ(sm_mgr_->ihs_.find(ix_name2), sm_mgr_->ihs_.end());
+
+    std::cout << "[DropTableWithIndexes] PASS!" << std::endl;
+}
+
+// 测试6：元数据持久化（close + reopen）
+TEST_F(SystemExecTest, MetadataPersistence) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"name", TYPE_STRING, 20}
+    };
+    sm_mgr_->create_table("persist_test", col_defs, ctx_);
+    sm_mgr_->create_index("persist_test", {"id"}, ctx_);
+
+    // 关闭数据库
+    sm_mgr_->close_db();
+
+    // 重新打开
+    sm_mgr_->open_db(db_name_);
+
+    // 验证表和索引都恢复了
+    EXPECT_TRUE(sm_mgr_->db_.is_table("persist_test"));
+    auto &tab = sm_mgr_->db_.get_table("persist_test");
+    EXPECT_EQ(tab.cols.size(), 2);
+    EXPECT_EQ(tab.cols[0].name, "id");
+    EXPECT_EQ(tab.cols[1].name, "name");
+    EXPECT_TRUE(tab.is_index({"id"}));
+    EXPECT_NE(sm_mgr_->fhs_.find("persist_test"), sm_mgr_->fhs_.end());
+    auto ix_name = ix_mgr_->get_index_name("persist_test", tab.indexes[0].cols);
+    EXPECT_NE(sm_mgr_->ihs_.find(ix_name), sm_mgr_->ihs_.end());
+
+    std::cout << "[MetadataPersistence] PASS!" << std::endl;
+}
+
+// ========== 执行层测试 ==========
+
+// 测试7：Insert + SeqScan 基础测试
+TEST_F(SystemExecTest, InsertAndSeqScan) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"name", TYPE_STRING, 20},
+        {"score", TYPE_FLOAT, 4}
+    };
+    sm_mgr_->create_table("students", col_defs, ctx_);
+
+    // 插入5条记录
+    for (int i = 1; i <= 5; i++) {
+        std::vector<Value> vals = {make_int(i), make_string("stu_" + std::to_string(i)), make_float(60.0f + i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "students", vals, ctx_);
+        inserter->Next();
+    }
+
+    // 全表扫描
+    EXPECT_EQ(count_records("students"), 5);
+
+    // 条件扫描：id > 3
+    auto cond = make_cond("students", "id", OP_GT, make_int(3));
+    EXPECT_EQ(count_records("students", {cond}), 2);
+
+    // 条件扫描：id == 1
+    auto cond2 = make_cond("students", "id", OP_EQ, make_int(1));
+    EXPECT_EQ(count_records("students", {cond2}), 1);
+
+    std::cout << "[InsertAndSeqScan] PASS!" << std::endl;
+}
+
+// 测试8：Delete 测试
+TEST_F(SystemExecTest, DeleteRecords) {
+    std::vector<ColDef> col_defs = {{"id", TYPE_INT, 4}};
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+
+    // 插入10条记录
+    for (int i = 0; i < 10; i++) {
+        std::vector<Value> vals = {make_int(i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", vals, ctx_);
+        inserter->Next();
+    }
+    EXPECT_EQ(count_records("t1"), 10);
+
+    // 用 SeqScan 找到 id < 5 的记录的 rid
+    auto cond = make_cond("t1", "id", OP_LT, make_int(5));
+    auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, ctx_);
+    std::vector<Rid> rids_to_delete;
+    scan->beginTuple();
+    while (!scan->is_end()) {
+        rids_to_delete.push_back(scan->rid());
+        scan->nextTuple();
+    }
+    EXPECT_EQ(rids_to_delete.size(), 5);
+
+    // 执行删除
+    auto deleter = std::make_unique<DeleteExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, rids_to_delete, ctx_);
+    deleter->Next();
+
+    // 验证剩余5条
+    EXPECT_EQ(count_records("t1"), 5);
+
+    // 验证剩余的都是 id >= 5
+    auto cond2 = make_cond("t1", "id", OP_GE, make_int(5));
+    EXPECT_EQ(count_records("t1", {cond2}), 5);
+    auto cond3 = make_cond("t1", "id", OP_LT, make_int(5));
+    EXPECT_EQ(count_records("t1", {cond3}), 0);
+
+    std::cout << "[DeleteRecords] PASS!" << std::endl;
+}
+
+// 测试9：Update 测试
+TEST_F(SystemExecTest, UpdateRecords) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"val", TYPE_INT, 4}
+    };
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+
+    // 插入5条：(0,0), (1,1), (2,2), (3,3), (4,4)
+    for (int i = 0; i < 5; i++) {
+        std::vector<Value> vals = {make_int(i), make_int(i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", vals, ctx_);
+        inserter->Next();
+    }
+
+    // 找到 id >= 3 的记录
+    auto cond = make_cond("t1", "id", OP_GE, make_int(3));
+    auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, ctx_);
+    std::vector<Rid> rids;
+    scan->beginTuple();
+    while (!scan->is_end()) {
+        rids.push_back(scan->rid());
+        scan->nextTuple();
+    }
+    EXPECT_EQ(rids.size(), 2);
+
+    // UPDATE t1 SET val = 999 WHERE id >= 3
+    Value new_val = make_int(999);
+    new_val.init_raw(4);
+    SetClause clause;
+    clause.lhs = {"t1", "val"};
+    clause.rhs = new_val;
+    auto updater = std::make_unique<UpdateExecutor>(sm_mgr_.get(), "t1", std::vector<SetClause>{clause},
+                                                     std::vector<Condition>{cond}, rids, ctx_);
+    updater->Next();
+
+    // 验证：val == 999 的记录应该有2条
+    auto cond2 = make_cond("t1", "val", OP_EQ, make_int(999));
+    EXPECT_EQ(count_records("t1", {cond2}), 2);
+
+    // 验证：总记录数不变
+    EXPECT_EQ(count_records("t1"), 5);
+
+    std::cout << "[UpdateRecords] PASS!" << std::endl;
+}
+
+// 测试10：Insert + Index 联动测试
+TEST_F(SystemExecTest, InsertWithIndex) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"val", TYPE_INT, 4}
+    };
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    sm_mgr_->create_index("t1", {"id"}, ctx_);
+
+    auto &tab = sm_mgr_->db_.get_table("t1");
+    auto ix_name = ix_mgr_->get_index_name("t1", tab.indexes[0].cols);
+
+    // 插入100条记录
+    for (int i = 0; i < 100; i++) {
+        std::vector<Value> vals = {make_int(i), make_int(i * 10)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", vals, ctx_);
+        inserter->Next();
+    }
+
+    EXPECT_EQ(count_records("t1"), 100);
+
+    // 验证索引中能找到每一个key
+    auto ih = sm_mgr_->ihs_.at(ix_name).get();
+    for (int i = 0; i < 100; i++) {
+        std::vector<Rid> result;
+        ASSERT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+        EXPECT_EQ(result.size(), 1);
+    }
+
+    std::cout << "[InsertWithIndex] PASS!" << std::endl;
+}
+
+// 测试11：Delete + Index 联动测试
+TEST_F(SystemExecTest, DeleteWithIndex) {
+    std::vector<ColDef> col_defs = {{"id", TYPE_INT, 4}};
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    sm_mgr_->create_index("t1", {"id"}, ctx_);
+
+    auto &tab = sm_mgr_->db_.get_table("t1");
+    auto ix_name = ix_mgr_->get_index_name("t1", tab.indexes[0].cols);
+
+    // 插入50条
+    for (int i = 0; i < 50; i++) {
+        std::vector<Value> vals = {make_int(i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", vals, ctx_);
+        inserter->Next();
+    }
+
+    // 删除偶数 id
+    auto cond = make_cond("t1", "id", OP_LT, make_int(25));
+    auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, ctx_);
+    std::vector<Rid> rids;
+    scan->beginTuple();
+    while (!scan->is_end()) {
+        rids.push_back(scan->rid());
+        scan->nextTuple();
+    }
+    auto deleter = std::make_unique<DeleteExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, rids, ctx_);
+    deleter->Next();
+
+    EXPECT_EQ(count_records("t1"), 25);
+
+    // 验证索引一致性：0~24不在索引中，25~49在索引中
+    auto ih = sm_mgr_->ihs_.at(ix_name).get();
+    for (int i = 0; i < 25; i++) {
+        std::vector<Rid> result;
+        EXPECT_FALSE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+    for (int i = 25; i < 50; i++) {
+        std::vector<Rid> result;
+        EXPECT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+
+    std::cout << "[DeleteWithIndex] PASS!" << std::endl;
+}
+
+// 测试12：Update + Index 联动测试
+TEST_F(SystemExecTest, UpdateWithIndex) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"val", TYPE_INT, 4}
+    };
+    sm_mgr_->create_table("t1", col_defs, ctx_);
+    sm_mgr_->create_index("t1", {"id"}, ctx_);
+
+    auto &tab = sm_mgr_->db_.get_table("t1");
+    auto ix_name = ix_mgr_->get_index_name("t1", tab.indexes[0].cols);
+
+    // 插入10条：(0,0)...(9,9)
+    for (int i = 0; i < 10; i++) {
+        std::vector<Value> vals = {make_int(i), make_int(i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", vals, ctx_);
+        inserter->Next();
+    }
+
+    // UPDATE t1 SET id = id + 100 WHERE id < 5
+    auto cond = make_cond("t1", "id", OP_LT, make_int(5));
+    auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), "t1", std::vector<Condition>{cond}, ctx_);
+    std::vector<Rid> rids;
+    scan->beginTuple();
+    while (!scan->is_end()) {
+        rids.push_back(scan->rid());
+        scan->nextTuple();
+    }
+
+    // 逐条更新 id = old_id + 100
+    auto fh = sm_mgr_->fhs_.at("t1").get();
+    for (auto &rid : rids) {
+        auto rec = fh->get_record(rid, ctx_);
+        int old_id = *(int *)(rec->data);
+        int new_id = old_id + 100;
+        Value new_val = make_int(new_id);
+        new_val.init_raw(4);
+        SetClause clause;
+        clause.lhs = {"t1", "id"};
+        clause.rhs = new_val;
+        auto updater = std::make_unique<UpdateExecutor>(sm_mgr_.get(), "t1", std::vector<SetClause>{clause},
+                                                         std::vector<Condition>{}, std::vector<Rid>{rid}, ctx_);
+        updater->Next();
+    }
+
+    // 验证索引：旧key 0~4不在，新key 100~104在，5~9也在
+    auto ih = sm_mgr_->ihs_.at(ix_name).get();
+    for (int i = 0; i < 5; i++) {
+        std::vector<Rid> result;
+        EXPECT_FALSE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+    for (int i = 5; i < 10; i++) {
+        std::vector<Rid> result;
+        EXPECT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+    for (int i = 100; i < 105; i++) {
+        std::vector<Rid> result;
+        EXPECT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+    }
+
+    EXPECT_EQ(count_records("t1"), 10);
+    std::cout << "[UpdateWithIndex] PASS!" << std::endl;
+}
+
+// 测试13：大批量 Insert + Delete + 验证一致性
+TEST_F(SystemExecTest, LargeScaleInsertDelete) {
+    std::vector<ColDef> col_defs = {{"id", TYPE_INT, 4}};
+    sm_mgr_->create_table("big", col_defs, ctx_);
+    sm_mgr_->create_index("big", {"id"}, ctx_);
+
+    auto &tab = sm_mgr_->db_.get_table("big");
+    auto ix_name = ix_mgr_->get_index_name("big", tab.indexes[0].cols);
+    int N = 500;
+
+    // 插入 N 条
+    for (int i = 0; i < N; i++) {
+        std::vector<Value> vals = {make_int(i)};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "big", vals, ctx_);
+        inserter->Next();
+    }
+    EXPECT_EQ(count_records("big"), N);
+
+    // 删除所有偶数
+    auto cond_even = make_cond("big", "id", OP_LT, make_int(N));
+    auto scan = std::make_unique<SeqScanExecutor>(sm_mgr_.get(), "big", std::vector<Condition>{}, ctx_);
+    std::vector<Rid> even_rids;
+    scan->beginTuple();
+    while (!scan->is_end()) {
+        auto rec = scan->Next();
+        int id = *(int *)(rec->data);
+        if (id % 2 == 0) {
+            even_rids.push_back(scan->rid());
+        }
+        scan->nextTuple();
+    }
+    auto deleter = std::make_unique<DeleteExecutor>(sm_mgr_.get(), "big", std::vector<Condition>{}, even_rids, ctx_);
+    deleter->Next();
+
+    EXPECT_EQ(count_records("big"), N / 2);
+
+    // 验证索引一致性
+    auto ih = sm_mgr_->ihs_.at(ix_name).get();
+    for (int i = 0; i < N; i++) {
+        std::vector<Rid> result;
+        if (i % 2 == 0) {
+            EXPECT_FALSE(ih->get_value((const char *)&i, &result, nullptr));
+        } else {
+            EXPECT_TRUE(ih->get_value((const char *)&i, &result, nullptr));
+        }
+    }
+
+    std::cout << "[LargeScaleInsertDelete] N=" << N << " PASS!" << std::endl;
+}
+
+// 测试14：多表操作
+TEST_F(SystemExecTest, MultipleTablesOps) {
+    // 创建3张表
+    sm_mgr_->create_table("t1", {{"a", TYPE_INT, 4}}, ctx_);
+    sm_mgr_->create_table("t2", {{"b", TYPE_INT, 4}, {"c", TYPE_STRING, 20}}, ctx_);
+    sm_mgr_->create_table("t3", {{"x", TYPE_FLOAT, 4}}, ctx_);
+
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t1"));
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t2"));
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t3"));
+
+    // 分别插入数据
+    for (int i = 0; i < 10; i++) {
+        auto ins1 = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t1", std::vector<Value>{make_int(i)}, ctx_);
+        ins1->Next();
+        auto ins2 = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t2", std::vector<Value>{make_int(i), make_string("row_" + std::to_string(i))}, ctx_);
+        ins2->Next();
+        auto ins3 = std::make_unique<InsertExecutor>(sm_mgr_.get(), "t3", std::vector<Value>{make_float(i * 1.5f)}, ctx_);
+        ins3->Next();
+    }
+
+    EXPECT_EQ(count_records("t1"), 10);
+    EXPECT_EQ(count_records("t2"), 10);
+    EXPECT_EQ(count_records("t3"), 10);
+
+    // 删除 t1
+    sm_mgr_->drop_table("t1", ctx_);
+    EXPECT_FALSE(sm_mgr_->db_.is_table("t1"));
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t2"));
+    EXPECT_TRUE(sm_mgr_->db_.is_table("t3"));
+
+    // t2 和 t3 数据不受影响
+    EXPECT_EQ(count_records("t2"), 10);
+    EXPECT_EQ(count_records("t3"), 10);
+
+    std::cout << "[MultipleTablesOps] PASS!" << std::endl;
+}
+
+// 测试15：持久化后数据完整性（写入数据 → close → reopen → 验证数据还在）
+TEST_F(SystemExecTest, DataPersistenceAfterReopen) {
+    std::vector<ColDef> col_defs = {
+        {"id", TYPE_INT, 4},
+        {"name", TYPE_STRING, 20}
+    };
+    sm_mgr_->create_table("persist", col_defs, ctx_);
+
+    // 插入20条
+    for (int i = 0; i < 20; i++) {
+        std::vector<Value> vals = {make_int(i), make_string("name_" + std::to_string(i))};
+        auto inserter = std::make_unique<InsertExecutor>(sm_mgr_.get(), "persist", vals, ctx_);
+        inserter->Next();
+    }
+    EXPECT_EQ(count_records("persist"), 20);
+
+    // 关闭并重新打开
+    sm_mgr_->close_db();
+    sm_mgr_->open_db(db_name_);
+
+    // 数据还在
+    EXPECT_EQ(count_records("persist"), 20);
+
+    // 条件查询也正确
+    auto cond = make_cond("persist", "id", OP_GE, make_int(15));
+    EXPECT_EQ(count_records("persist", {cond}), 5);
+
+    std::cout << "[DataPersistenceAfterReopen] PASS!" << std::endl;
 }
