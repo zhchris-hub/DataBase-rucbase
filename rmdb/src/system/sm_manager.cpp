@@ -85,7 +85,28 @@ void SmManager::drop_db(const std::string& db_name) {
  * @param {string&} db_name 数据库名称，与文件夹同名
  */
 void SmManager::open_db(const std::string& db_name) {
-    
+    if(!is_dir(db_name))
+    {
+        throw DatabaseNotFoundError(db_name);
+    }
+    if(chdir(db_name.c_str()) < 0)
+    {
+        throw UnixError();
+    }
+    std::ifstream ifs(DB_META_NAME);
+    ifs >> db_;
+    for(auto &entry : db_.tabs_)
+    {
+        auto &tab_name = entry.first;
+        fhs_.emplace(tab_name, rm_manager_->open_file(tab_name));
+
+        //打开改表的所有索引
+        for(auto &index : entry.second.indexes)
+        {
+            auto ix_name = ix_manager_->get_index_name(tab_name, index.cols);
+            ihs_.emplace(ix_name, ix_manager_->open_index(tab_name, index.cols));
+        }
+    }
 }
 
 /**
@@ -101,7 +122,24 @@ void SmManager::flush_meta() {
  * @description: 关闭数据库并把数据落盘
  */
 void SmManager::close_db() {
-    
+    for(auto &entry : fhs_)
+    {
+        rm_manager_->close_file(entry.second.get());
+    }
+    fhs_.clear();
+
+    for(auto &entry : ihs_)
+    {
+        ix_manager_->close_index(entry.second.get());
+    }
+    ihs_.clear();
+    //写回元数据
+    flush_meta();
+    // 切换回上级目录
+    if(chdir("..") < 0)
+    {
+        throw UnixError();
+    }
 }
 
 /**
@@ -188,7 +226,28 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
  * @param {Context*} context
  */
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
-    
+    if(!db_.is_table(tab_name))
+    {
+        throw TableNotFoundError(tab_name);
+    }
+    // 删除表文件
+    TabMeta &tab = db_.get_table(tab_name);
+    //删除该表所有索引
+    for(auto &index : tab.indexes)
+    {
+        auto ix_name = ix_manager_->get_index_name(tab_name, index.cols);
+        ix_manager_->close_index(ihs_.at(ix_name).get());
+        ix_manager_->destroy_index(tab_name, index.cols);
+        ihs_.erase(ix_name);
+    }
+
+    //关闭并删除表文件
+    rm_manager_->close_file(fhs_.at(tab_name).get());
+    rm_manager_->destroy_file(tab_name);
+    fhs_.erase(tab_name);
+    // 从元数据中删除表
+    db_.tabs_.erase(tab_name);
+    flush_meta();
 }
 
 /**
@@ -198,7 +257,36 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
  * @param {Context*} context
  */
 void SmManager::create_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
-    
+    TabMeta &tab = db_.get_table(tab_name);
+    if(tab.is_index(col_names))
+    {
+        throw IndexExistsError(tab_name, col_names);
+    }
+    std::vector<ColMeta> index_cols;
+
+    //根据列名获取列元数据
+    for(auto &col_name : col_names)
+    {
+        index_cols.push_back(*tab.get_col(col_name));
+    }
+
+    //创建索引文件
+    ix_manager_->create_index(tab_name, index_cols);
+    auto ix_name = ix_manager_->get_index_name(tab_name, index_cols);
+    ihs_.emplace(ix_name, ix_manager_->open_index(tab_name, index_cols));
+
+    //更新元数据
+    IndexMeta index_meta;
+    index_meta.tab_name = tab_name;
+    index_meta.cols = index_cols;
+    index_meta.col_num = index_cols.size();
+    index_meta.col_tot_len = 0;
+    for(auto &col : index_cols)
+    {
+        index_meta.col_tot_len += col.len;
+    }
+    tab.indexes.push_back(index_meta);
+    flush_meta();
 }
 
 /**
@@ -208,7 +296,21 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
  * @param {Context*} context
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
+    TabMeta &tab = db_.get_table(tab_name);
+    if(!tab.is_index(col_names))
+    {
+        throw IndexNotFoundError(tab_name, col_names);
+    }
+
+    //根据列名转成ColMeta
+    std::vector<ColMeta> index_cols;
+    for(auto &col_name : col_names)
+    {
+        index_cols.push_back(*tab.get_col(col_name));
+    }
     
+    //关闭删除索引文件
+    drop_index(tab_name, index_cols, context);
 }
 
 /**
@@ -218,5 +320,19 @@ void SmManager::drop_index(const std::string& tab_name, const std::vector<std::s
  * @param {Context*} context
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<ColMeta>& cols, Context* context) {
+    TabMeta &tab = db_.get_table(tab_name);
+    std::vector<std::string> col_names;
+    for(auto &col : cols)
+    {
+        col_names.push_back(col.name);
+    }
+    auto ix_name = ix_manager_->get_index_name(tab_name, cols);
+    ix_manager_->close_index(ihs_.at(ix_name).get());
+    ix_manager_->destroy_index(tab_name, cols);
+    ihs_.erase(ix_name);
     
+    //更新元数据
+    auto index_meta = tab.get_index_meta(col_names);
+    tab.indexes.erase(index_meta);
+    flush_meta();
 }
