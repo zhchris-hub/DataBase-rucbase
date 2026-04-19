@@ -38,7 +38,41 @@ class UpdateExecutor : public AbstractExecutor {
         context_ = context;
     }
     std::unique_ptr<RmRecord> Next() override {
-        
+        for(auto &rid : rids_){
+            auto record = fh_->get_record(rid, context_);
+            //删除旧索引
+            for(size_t i = 0; i < tab_.indexes.size(); i++){
+                auto &index = tab_.indexes[i];
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                int offset = 0;
+                char *key = new char[index.col_tot_len];
+                for(size_t j = 0; j < index.cols.size(); j++){
+                    memcpy(key + offset, record->data + index.cols[j].offset, index.cols[j].len);
+                    offset += index.cols[j].len; 
+                } 
+                ih->delete_entry(key, context_->txn_);
+                delete[] key;
+            }
+            //修改记录
+            for(auto &clause : set_clauses_){
+                auto col = get_col(tab_.cols, clause.lhs);
+                memcpy(record->data + col->offset, clause.rhs.raw->data, col->len);
+            }
+            fh_->update_record(rid, record->data, context_);
+            //插入新索引
+            for(size_t i = 0; i < tab_.indexes.size(); i++){
+                auto &index = tab_.indexes[i];
+                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
+                int offset = 0;
+                char *key = new char[index.col_tot_len];
+                for(size_t j = 0; j < index.cols.size(); j++){
+                    memcpy(key + offset, record->data + index.cols[j].offset, index.cols[j].len);
+                    offset += index.cols[j].len; 
+                } 
+                ih->insert_entry(key, rid, context_->txn_);
+                delete[] key;
+            }
+        }
         return nullptr;
     }
 

@@ -39,13 +39,35 @@ class ProjectionExecutor : public AbstractExecutor {
         len_ = curr_offset;
     }
 
-    void beginTuple() override {}
-
-    void nextTuple() override {}
-
-    std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
+    void beginTuple() override {
+        prev_->beginTuple();
     }
 
+    void nextTuple() override {
+        prev_->nextTuple();
+    }
+
+    std::unique_ptr<RmRecord> Next() override {
+        //从子算子中拿到完整记录
+        auto prev_record = prev_->Next();
+        //构建新记录（只包含投影）
+        auto proj_record = std::make_unique<RmRecord>(len_);
+        //遍历sel_idxs_,把旧记录拷贝到新记录里
+        for (size_t i = 0; i < sel_idxs_.size(); i++) {
+            auto &prev_col = prev_->cols()[sel_idxs_[i]];
+            auto &proj_col = cols_[i];
+            memcpy(proj_record->data + proj_col.offset, prev_record->data + prev_col.offset, prev_col.len);
+        }
+        return proj_record;
+    }   
+
+    bool is_end(){
+        return prev_->is_end();
+    }
+    
     Rid &rid() override { return _abstract_rid; }
+
+    size_t tupleLen() const override { return len_; }
+    
+    const std::vector<ColMeta> &cols() const override { return cols_; }
 };

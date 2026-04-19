@@ -34,6 +34,57 @@ class IndexScanExecutor : public AbstractExecutor {
 
     SmManager *sm_manager_;
 
+        //条件判断函数
+    bool eval_cond(const Condition &cond, const RmRecord &record)
+    {
+        auto lhs_col = get_col(cols_, cond.lhs_col);
+        char *lhs_data = record.data + lhs_col->offset;
+        
+        char *rhs_data;
+        if(cond.is_rhs_val){
+            rhs_data = cond.rhs_val.raw->data;
+        }else{
+            auto rhs_col = get_col(cols_, cond.rhs_col);
+            rhs_data = record.data + rhs_col->offset;
+        }
+        //直接复用这个索引层ix_compare函数
+        int cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
+        
+        switch(cond.op)
+        {
+            case OP_EQ: return cmp == 0;
+            case OP_NE: return cmp != 0;
+            case OP_LT: return cmp < 0;
+            case OP_GT: return cmp > 0;
+            case OP_LE: return cmp <= 0;
+            case OP_GE: return cmp >= 0;
+            default: return false;
+        }
+    }
+
+
+    bool eval_conds(const RmRecord &record)
+    {
+        for(auto &cond : conds_)
+        {
+            if(!eval_cond(cond, record))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    //找到下一条有效数据
+    void find_next_valid_tuple(){
+        while (!scan_->is_end()) {
+            rid_ = scan_->rid();
+            auto record = fh_->get_record(rid_, context_);
+            if (eval_conds(*record)) {
+                break;
+            }
+            scan_->next();
+        }
+    }
    public:
     IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names,
                     Context *context) {
@@ -65,16 +116,50 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
     void beginTuple() override {
-        
+        auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_col_names_)).get();
+
+        //默认扫描整个索引
+        Iid lower = ih->leaf_begin();
+        Iid upper = ih->leaf_end();
+
+        //更具条件缩小范围
+        for(auto &cond : fed_conds_) {
+            if(cond.is_rhs_val){
+                char *key = cond.rhs_val.raw->data;
+                if(cond.op == OP_EQ){
+                    lower = ih->lower_bound(key);
+                    upper = ih->upper_bound(key);
+                }else if(cond.op == OP_LT){
+                    upper = ih->lower_bound(key);
+                }else if(cond.op == OP_GT){
+                    lower = ih->upper_bound(key);
+                }else if(cond.op == OP_LE){
+                    upper = ih->upper_bound(key);
+                }else if(cond.op == OP_GE){
+                    lower = ih->lower_bound(key);
+                }
+            }
+        }
+        scan_ = std::make_unique<IxScan>(ih, lower, upper, sm_manager_->get_bpm());
+        find_next_valid_tuple();
     }
 
     void nextTuple() override {
-        
+        scan_->next();
+        find_next_valid_tuple();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
+        return fh_->get_record(rid_, context_);
     }
 
+    bool is_end() const override {
+        return scan_->is_end();
+    }
+    size_t tupleLen() const override {
+        return len_;
+    }
+
+    const std::vector<ColMeta> &cols() const { return cols_; }
     Rid &rid() override { return rid_; }
 };

@@ -29,6 +29,58 @@ class SeqScanExecutor : public AbstractExecutor {
     std::unique_ptr<RecScan> scan_;     // table_iterator
 
     SmManager *sm_manager_;
+    //条件判断函数
+    bool eval_cond(const Condition &cond, const RmRecord &record)
+    {
+        auto lhs_col = get_col(cols_, cond.lhs_col);
+        char *lhs_data = record.data + lhs_col->offset;
+        
+        char *rhs_data;
+        if(cond.is_rhs_val){
+            rhs_data = cond.rhs_val.raw->data;
+        }else{
+            auto rhs_col = get_col(cols_, cond.rhs_col);
+            rhs_data = record.data + rhs_col->offset;
+        }
+        //直接复用这个索引层ix_compare函数
+        int cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
+        
+        switch(cond.op)
+        {
+            case OP_EQ: return cmp == 0;
+            case OP_NE: return cmp != 0;
+            case OP_LT: return cmp < 0;
+            case OP_GT: return cmp > 0;
+            case OP_LE: return cmp <= 0;
+            case OP_GE: return cmp >= 0;
+            default: return false;
+        }
+    }
+
+
+    bool eval_conds(const RmRecord &record)
+    {
+        for(auto &cond : conds_)
+        {
+            if(!eval_cond(cond, record))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    //找到下一条有效数据
+    void find_next_valid_tuple(){
+        while(!scan_->is_end()){
+            rid_ = scan_->rid();
+            auto record = fh_->get_record(rid_, context_);
+            if(eval_conds(*record))
+            {
+                return;
+            }
+            scan_->next();
+        }
+    }
 
    public:
     SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
@@ -46,16 +98,25 @@ class SeqScanExecutor : public AbstractExecutor {
     }
 
     void beginTuple() override {
-        
+        scan_ = std::make_unique<RmScan>(fh_);
+        find_next_valid_tuple();
     }
 
     void nextTuple() override {
-        
+        scan_->next();
+        find_next_valid_tuple();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
+        return fh_->get_record(rid_, context_);
     }
 
+    bool is_end() const override {
+        return scan_->is_end();
+    }
     Rid &rid() override { return rid_; }
+
+    size_t tupleLen() const override { return len_; }
+    
+    const std::vector<ColMeta> &cols() const override { return cols_; }
 };

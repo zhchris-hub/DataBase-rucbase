@@ -72,6 +72,7 @@ struct Value {
     }
 };
 
+//分别是：==, !=, <, >, <=, >=
 enum CompOp { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE };
 
 struct Condition {
