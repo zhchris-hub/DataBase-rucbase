@@ -61,7 +61,7 @@ class ProjectionExecutor : public AbstractExecutor {
         return proj_record;
     }   
 
-    bool is_end(){
+    bool is_end() const override {
         return prev_->is_end();
     }
     
