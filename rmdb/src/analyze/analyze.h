@@ -50,11 +50,17 @@ public:
     std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
 
 private:
+    // 校验列是否存在，若未指定表名则自动推断并补全
     TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
+    // 获取指定表名列表中所有表的全部列元数据，拼接到 all_cols 中
     void get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols);
+    // 将 Parser 层的 AST 条件(BinaryExpr) 转换为系统内部的 Condition 结构（纯格式转换，不做语义检查）
     void get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds);
+    // 对 WHERE 条件做语义检查：补全列的表名、验证列存在性、检查左右类型匹配、将 Value 序列化为 raw 字节
     void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds);
+    // 将 Parser 层的 AST 值节点(ast::Value) 转换为系统内部的 Value 结构
     Value convert_sv_value(const std::shared_ptr<ast::Value> &sv_val);
+    // 将 Parser 层的比较运算符枚举(ast::SvCompOp) 转换为系统内部的 CompOp 枚举
     CompOp convert_sv_comp_op(ast::SvCompOp op);
 };
 
