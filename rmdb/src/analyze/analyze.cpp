@@ -24,7 +24,9 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         query->tables = std::move(x->tabs);
         /** TODO: 检查表是否存在 */
         for(auto &tab_name : query->tables){
-            sm_manager_->db_.get_table(tab_name);
+            if(!sm_manager_->db_.is_table(tab_name)){
+                throw TableNotFoundError(tab_name);
+            }
         }
 
         // 处理target list，再target list中添加上表名，例如 a.id
@@ -52,8 +54,10 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         check_clause(query->tables, query->conds);
     } else if (auto x = std::dynamic_pointer_cast<ast::UpdateStmt>(parse)) {
         /** TODO: */
+        if(!sm_manager_->db_.is_table(x->tab_name)){
+            throw TableNotFoundError(x->tab_name);
+        }
         query->tables.push_back(x->tab_name);
-        sm_manager_->db_.get_table(x->tab_name);
         get_clause(x->conds, query->conds);
         check_clause(query->tables, query->conds);
         TabMeta &tab = sm_manager_->db_.get_table(x->tab_name);
@@ -62,6 +66,15 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
             clause.lhs = {.tab_name = x->tab_name, .col_name = sv_set->col_name};
             auto col = tab.get_col(sv_set->col_name);  // 列不存在会抛 ColumnNotFoundError
             clause.rhs = convert_sv_value(sv_set->val);
+            // int → float 隐式提升（安全，不丢精度）
+            if (col->type == TYPE_FLOAT && clause.rhs.type == TYPE_INT) {
+                clause.rhs.set_float((float)clause.rhs.int_val);
+            }else if(col->type == TYPE_INT && clause.rhs.type == TYPE_FLOAT){
+                clause.rhs.set_int((int)clause.rhs.float_val);
+            }
+            if(clause.rhs.type == TYPE_STRING && (int)clause.rhs.str_val.size() > col->len ){
+                throw StringOverflowError();
+            }
             clause.rhs.init_raw(col->len);
             if (col->type != clause.rhs.type) {
                 throw IncompatibleTypeError(coltype2str(col->type), coltype2str(clause.rhs.type));
@@ -70,13 +83,44 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         }
 
     } else if (auto x = std::dynamic_pointer_cast<ast::DeleteStmt>(parse)) {
+        if(!sm_manager_->db_.is_table(x->tab_name)) {
+            throw TableNotFoundError(x->tab_name);
+        }
+        query->tables.push_back(x->tab_name);
         //处理where条件
         get_clause(x->conds, query->conds);
         check_clause({x->tab_name}, query->conds);        
     } else if (auto x = std::dynamic_pointer_cast<ast::InsertStmt>(parse)) {
-        // 处理insert 的values值
-        for (auto &sv_val : x->vals) {
-            query->values.push_back(convert_sv_value(sv_val));
+        if(!sm_manager_->db_.is_table(x->tab_name)) {
+            throw TableNotFoundError(x->tab_name);
+        }
+        query->tables.push_back(x->tab_name);
+        if(x->vals.empty() || x->vals.size() != sm_manager_->db_.get_table(x->tab_name).cols.size()){
+            throw InvalidValueCountError();
+        }
+        const TabMeta &tab = sm_manager_->db_.get_table(x->tab_name);
+        for(size_t i = 0; i < x->vals.size() ; i++)
+        {
+            Value val = convert_sv_value(x->vals[i]);
+            const ColMeta &col = tab.cols[i];
+            // int → float 补零
+            if(col.type == TYPE_FLOAT && val.type == TYPE_INT){
+                val.set_float(float(val.int_val));      // 90 → 90.0
+            }
+            // float → int 截断
+            else if(col.type == TYPE_INT && val.type == TYPE_FLOAT){
+                val.set_int((int)val.float_val);        // 90.7 → 90
+            }
+            // 继续类型检查
+            if(col.type != val.type){
+                throw IncompatibleTypeError(coltype2str(col.type), coltype2str(val.type));
+            }
+            // 字符串溢出检查
+            if(val.type == TYPE_STRING && (int)val.str_val.size() > col.len ){
+                throw StringOverflowError();
+            }
+
+            query->values.push_back(std::move(val));
         }
     } else {
         // do nothing
@@ -159,6 +203,10 @@ void Analyze::check_clause(const std::vector<std::string> &tab_names, std::vecto
         ColType lhs_type = lhs_col->type;
         ColType rhs_type;
         if (cond.is_rhs_val) {
+            // int → float 隐式提升（安全，不丢精度）
+            if (lhs_type == TYPE_FLOAT && cond.rhs_val.type == TYPE_INT) {
+                cond.rhs_val.set_float((float)cond.rhs_val.int_val);
+            }
             cond.rhs_val.init_raw(lhs_col->len);
             rhs_type = cond.rhs_val.type;
         } else {
