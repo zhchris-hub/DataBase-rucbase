@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 #include "execution_defs.h"
 #include "execution_manager.h"
 #include "executor_abstract.h"
+#include <string_view>
 #include "index/ix.h"
 #include "system/sm.h"
 
@@ -29,17 +30,30 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     bool eval_cond(const Condition &cond, const RmRecord &record)
     {
         auto lhs_col = get_col(cols_, cond.lhs_col);
+        if (record.is_null(lhs_col->offset)) return false;
         char *lhs_data = record.data + lhs_col->offset;
         
-        char *rhs_data;
+        const char *rhs_data;
+        int rhs_len = lhs_col->len;
         if(cond.is_rhs_val){
             rhs_data = cond.rhs_val.raw->data;
         }else{
             auto rhs_col = get_col(cols_, cond.rhs_col);
+            if (record.is_null(rhs_col->offset)) return false;
             rhs_data = record.data + rhs_col->offset;
+            rhs_len = rhs_col->len;
         }
-        //直接复用这个索引层ix_compare函数
-        int cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
+        int cmp;
+        if (lhs_col->type == TYPE_STRING) {
+            auto text = [](const char *data, int len) {
+                std::string_view value(data, len);
+                while (!value.empty() && value.back() == '\0') value.remove_suffix(1);
+                return value;
+            };
+            cmp = text(lhs_data, lhs_col->len).compare(text(rhs_data, rhs_len));
+        } else {
+            cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
+        }
         
         switch(cond.op)
         {
@@ -65,16 +79,26 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
         }
         return true;
     }
+    std::unique_ptr<RmRecord> combine_current() {
+        auto left_record = left_->Next();
+        auto right_record = right_->Next();
+        auto joined = std::make_unique<RmRecord>(len_);
+        memcpy(joined->data, left_record->data, left_->tupleLen());
+        memcpy(joined->data + left_->tupleLen(), right_record->data, right_->tupleLen());
+        for (const auto &col : left_->cols()) {
+            if (left_record->is_null(col.offset)) joined->set_null(col.offset);
+        }
+        for (const auto &col : right_->cols()) {
+            if (right_record->is_null(col.offset)) joined->set_null(left_->tupleLen() + col.offset);
+        }
+        return joined;
+    }
+
     //找到下一条有效数据
     void find_next_valid_tuple(){
         while(!left_->is_end()){
             while(!right_->is_end()){
-                //拼接左右记录
-                auto left_record = left_->Next();
-                auto right_record = right_->Next();
-                auto join_record = std::make_unique<RmRecord>(len_);
-                memcpy(join_record->data, left_record->data, left_->tupleLen());
-                memcpy(join_record->data + left_->tupleLen(), right_record->data, right_->tupleLen());
+                auto join_record = combine_current();
                 if(eval_conds(*join_record)){
                     return;
                 }
@@ -105,23 +129,20 @@ class NestedLoopJoinExecutor : public AbstractExecutor {
     }
 
     void beginTuple() override {
+        isend = false;
         left_->beginTuple();
         right_->beginTuple();
         find_next_valid_tuple();
     }
 
     void nextTuple() override {
+        if (isend) return;
         right_->nextTuple();
         find_next_valid_tuple();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        auto left_record = left_->Next();
-        auto right_record = right_->Next();
-        auto join_record = std::make_unique<RmRecord>(len_);
-        memcpy(join_record->data, left_record->data, left_->tupleLen());
-        memcpy(join_record->data + left_->tupleLen(), right_record->data, right_->tupleLen());
-        return join_record;
+        return is_end() ? nullptr : combine_current();
     }
 
     bool is_end() const override {

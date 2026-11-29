@@ -22,16 +22,34 @@ See the Mulan PSL v2 for more details. */
 #include "index/ix.h"
 #include "record_printer.h"
 
-// 目前的索引匹配规则为：完全匹配索引字段，且全部为单点查询，不会自动调整where条件的顺序
-bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_conds, std::vector<std::string>& index_col_names) {
+// 按索引定义匹配等值键；单列索引也可用于范围过滤。
+bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_conds,
+                             std::vector<std::string> &index_col_names) {
     index_col_names.clear();
-    for(auto& cond: curr_conds) {
-        if(cond.is_rhs_val && cond.op == OP_EQ && cond.lhs_col.tab_name.compare(tab_name) == 0)
-            index_col_names.push_back(cond.lhs_col.col_name);
+    const auto &table = sm_manager_->db_.get_table(tab_name);
+    const IndexMeta *chosen = nullptr;
+    for (const auto &index : table.indexes) {
+        bool exact = std::all_of(index.cols.begin(), index.cols.end(), [&](const auto &col) {
+            return std::any_of(curr_conds.begin(), curr_conds.end(), [&](const auto &cond) {
+                return cond.is_rhs_val && cond.op == OP_EQ && cond.lhs_col.tab_name == tab_name &&
+                       cond.lhs_col.col_name == col.name;
+            });
+        });
+        if (exact && (!chosen || index.cols.size() > chosen->cols.size())) chosen = &index;
     }
-    TabMeta& tab = sm_manager_->db_.get_table(tab_name);
-    if(tab.is_index(index_col_names)) return true;
-    return false;
+    if (!chosen) {
+        for (const auto &index : table.indexes) {
+            if (index.cols.size() != 1) continue;
+            bool range = std::any_of(curr_conds.begin(), curr_conds.end(), [&](const auto &cond) {
+                return cond.is_rhs_val && cond.op != OP_NE && cond.lhs_col.tab_name == tab_name &&
+                       cond.lhs_col.col_name == index.cols.front().name;
+            });
+            if (range) { chosen = &index; break; }
+        }
+    }
+    if (!chosen) return false;
+    for (const auto &col : chosen->cols) index_col_names.push_back(col.name);
+    return true;
 }
 
 /**
@@ -48,7 +66,8 @@ std::vector<Condition> pop_conds(std::vector<Condition> &conds, std::string tab_
     std::vector<Condition> solved_conds;
     auto it = conds.begin();
     while (it != conds.end()) {
-        if ((tab_names.compare(it->lhs_col.tab_name) == 0 && it->is_rhs_val) || (it->lhs_col.tab_name.compare(it->rhs_col.tab_name) == 0)) {
+        if (it->lhs_col.tab_name == tab_names &&
+            (it->is_rhs_val || it->rhs_col.tab_name == tab_names)) {
             solved_conds.emplace_back(std::move(*it));
             it = conds.erase(it);
         } else {
@@ -128,6 +147,9 @@ std::shared_ptr<Query> Planner::logical_optimization(std::shared_ptr<Query> quer
 std::shared_ptr<Plan> Planner::physical_optimization(std::shared_ptr<Query> query, Context *context)
 {
     std::shared_ptr<Plan> plan = make_one_rel(query);
+    if (query->is_aggregate) {
+        plan = std::make_shared<AggregatePlan>(plan, query->group_by, query->aggregates);
+    }
     
     // 其他物理优化
 
@@ -268,19 +290,7 @@ std::shared_ptr<Plan> Planner::generate_sort_plan(std::shared_ptr<Query> query, 
     if(!x->has_sort) {
         return plan;
     }
-    std::vector<std::string> tables = query->tables;
-    std::vector<ColMeta> all_cols;
-    for (auto &sel_tab_name : tables) {
-        // 这里db_不能写成get_db(), 注意要传指针
-        const auto &sel_tab_cols = sm_manager_->db_.get_table(sel_tab_name).cols;
-        all_cols.insert(all_cols.end(), sel_tab_cols.begin(), sel_tab_cols.end());
-    }
-    TabCol sel_col;
-    for (auto &col : all_cols) {
-        if(col.name.compare(x->order->cols->col_name) == 0 )
-        sel_col = {.tab_name = col.tab_name, .col_name = col.name};
-    }
-    return std::make_shared<SortPlan>(T_Sort, std::move(plan), sel_col, 
+    return std::make_shared<SortPlan>(T_Sort, std::move(plan), query->order_col,
                                     x->order->orderby_dir == ast::OrderBy_DESC);
 }
 
@@ -300,7 +310,7 @@ std::shared_ptr<Plan> Planner::generate_select_plan(std::shared_ptr<Query> query
     auto sel_cols = query->cols;
     std::shared_ptr<Plan> plannerRoot = physical_optimization(query, context);
     plannerRoot = std::make_shared<ProjectionPlan>(T_Projection, std::move(plannerRoot), 
-                                                        std::move(sel_cols));
+                                                        std::move(sel_cols), query->output_cols);
 
     return plannerRoot;
 }

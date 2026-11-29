@@ -83,13 +83,20 @@ single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."
 "EXIT" { return EXIT; }
 "HELP" { return HELP; }
 "ORDER" { return ORDER; }
-"BY" {  return BY;  }
+"BY" { return BY; }
+"GROUP" { return GROUP; }
+"AS" { return AS; }
+"COUNT" { return COUNT; }
+"SUM" { return SUM; }
+"AVG" { return AVG; }
+"MAX" { return MAX; }
+"MIN" { return MIN; }
 "ASC" { return ASC; }
 "ENABLE_NESTLOOP" { return ENABLE_NESTLOOP; }
 "ENABLE_SORTMERGE" { return ENABLE_SORTMERGE; }
-"TRUE" { 
+"TRUE" {
     yylval->sv_bool = true;
-    return VALUE_BOOL; 
+    return VALUE_BOOL;
 }
 "FALSE" {
     yylval->sv_bool = false;

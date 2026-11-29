@@ -10,6 +10,7 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <memory>
@@ -30,8 +31,8 @@ class Planner {
    private:
     SmManager *sm_manager_;
 
-    bool enable_nestedloop_join = true;
-    bool enable_sortmerge_join = false;
+    std::atomic<bool> enable_nestedloop_join{true};
+    std::atomic<bool> enable_sortmerge_join{false};
 
    public:
     Planner(SmManager *sm_manager) : sm_manager_(sm_manager) {}
