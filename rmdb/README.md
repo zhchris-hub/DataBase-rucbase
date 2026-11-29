@@ -1,3 +1,5 @@
+> 当前实现及本地验证方法见 [功能实现与测试](../docs/功能实现与测试.md)。本文件保留上游框架介绍。
+
 <div align="center">
 <img src="RMDB.jpg"  width=25%  /> 
 </div>

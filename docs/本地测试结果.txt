@@ -1,0 +1,64 @@
+本地验证记录（2026-11-29）
+
+环境：Debian 13，GCC 14.2.0，CMake 3.31.6，Flex 2.6.4，Bison 3.8.2，Python 3.12.14。
+构建：Debug；另构建 RMDB_SANITIZE=ON 的 AddressSanitizer + UndefinedBehaviorSanitizer 版本。
+
+C++ 用例：原有28、聚合14、事务8、MVCC7、恢复11、基础修复10，共78项。
+其他验证：原有解析器测试程序、10个真实 TCP 服务端场景。
+
+Debug 命令：ctest --test-dir build --output-on-failure -j2
+Internal ctest changing into directory: /workspace/scratch/6a70b2fc71b9/rmdb_review_build/debug
+Test project /workspace/scratch/6a70b2fc71b9/rmdb_review_build/debug
+    Start 1: unit_test
+    Start 8: server_test
+1/8 Test #8: server_test ......................   Passed    4.10 sec
+    Start 7: foundation_test
+2/8 Test #7: foundation_test ..................   Passed    0.20 sec
+    Start 6: recovery_test
+3/8 Test #6: recovery_test ....................   Passed    0.06 sec
+    Start 3: aggregation_test
+4/8 Test #3: aggregation_test .................   Passed    0.04 sec
+    Start 5: mvcc_test
+5/8 Test #5: mvcc_test ........................   Passed    0.01 sec
+    Start 4: transaction_test
+6/8 Test #4: transaction_test .................   Passed    0.01 sec
+    Start 2: test_parser
+7/8 Test #2: test_parser ......................   Passed    0.00 sec
+8/8 Test #1: unit_test ........................   Passed    6.89 sec
+
+100% tests passed, 0 tests failed out of 8
+
+Total Test time (real) =   6.90 sec
+
+ASan/UBSan 命令：
+ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  ctest --test-dir build-asan --output-on-failure -j2
+Internal ctest changing into directory: /workspace/scratch/6a70b2fc71b9/rmdb_review_build/asan
+Test project /workspace/scratch/6a70b2fc71b9/rmdb_review_build/asan
+    Start 1: unit_test
+    Start 2: test_parser
+1/8 Test #2: test_parser ......................   Passed    0.02 sec
+    Start 3: aggregation_test
+2/8 Test #3: aggregation_test .................   Passed    0.23 sec
+    Start 4: transaction_test
+3/8 Test #4: transaction_test .................   Passed    0.10 sec
+    Start 5: mvcc_test
+4/8 Test #5: mvcc_test ........................   Passed    0.07 sec
+    Start 6: recovery_test
+5/8 Test #6: recovery_test ....................   Passed    0.20 sec
+    Start 7: foundation_test
+6/8 Test #7: foundation_test ..................   Passed    1.04 sec
+    Start 8: server_test
+7/8 Test #8: server_test ......................   Passed    4.24 sec
+8/8 Test #1: unit_test ........................   Passed   11.39 sec
+
+100% tests passed, 0 tests failed out of 8
+
+Total Test time (real) =  11.39 sec
+
+泄漏检测说明：本环境启用 detect_leaks=1 时，LeakSanitizer 报
+“LeakSanitizer has encountered a fatal error” 和 “does not work under ptrace”。
+因此上面的通过结果使用 detect_leaks=0；没有把泄漏检查记为通过。
+ASan 地址访问检查和 UBSan 未定义行为检查均保留开启，错误立即失败。
+
+验证范围是仓库自带测试和本次新增回归，没有运行比赛隐藏测评或 TPC-C 性能测评。
