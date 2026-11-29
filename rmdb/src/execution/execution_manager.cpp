@@ -30,7 +30,7 @@ const char *help_info = "Supported SQL syntax:\n"
                    "  INSERT INTO table_name VALUES (value [, value ...])\n"
                    "  DELETE FROM table_name [WHERE where_clause]\n"
                    "  UPDATE table_name SET column_name = value [, column_name = value ...] [WHERE where_clause]\n"
-                   "  SELECT selector FROM table_name [WHERE where_clause]\n"
+                   "  SELECT selector FROM table_name [WHERE where_clause] [GROUP BY column [, column ...]] [ORDER BY column [ASC|DESC]]\n"
                    "type:\n"
                    "  {INT | FLOAT | CHAR(n)}\n"
                    "where_clause:\n"
@@ -42,11 +42,14 @@ const char *help_info = "Supported SQL syntax:\n"
                    "op:\n"
                    "  {= | <> | < | > | <= | >=}\n"
                    "selector:\n"
-                   "  {* | column [, column ...]}\n";
+                   "  {* | column | COUNT(*) | COUNT(column) | SUM(column) | AVG(column) | MIN(column) | MAX(column)} [AS alias] [, ...]\n"
+                   "  BEGIN; COMMIT; ROLLBACK; ABORT;\n";
 
 // 主要负责执行DDL语句
 void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
     if (auto x = std::dynamic_pointer_cast<DDLPlan>(plan)) {
+        auto ddl_guard = txn_mgr_->mutation_guard();
+        txn_mgr_->prepare_ddl(context->txn_, context->log_mgr_);
         switch(x->tag) {
             case T_CreateTable:
             {
@@ -72,6 +75,7 @@ void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
                 throw InternalError("Unexpected field type");
                 break;  
         }
+        txn_mgr_->finish_ddl(context->txn_, context->log_mgr_);
     }
 }
 
@@ -98,6 +102,7 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Co
             case T_Transaction_begin:
             {
                 // 显示开启一个事务
+                if (context->txn_->get_txn_mode()) throw RMDBError("Transaction already started");
                 context->txn_->set_txn_mode(true);
                 break;
             }  
@@ -175,10 +180,16 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         for (auto &col : executorTreeRoot->cols()) {
             std::string col_str;
             char *rec_buf = Tuple->data + col.offset;
-            if (col.type == TYPE_INT) {
-                col_str = std::to_string(*(int *)rec_buf);
+            if (Tuple->is_null(col.offset)) {
+                col_str = "NULL";
+            } else if (col.type == TYPE_INT) {
+                int value;
+                std::memcpy(&value, rec_buf, sizeof(value));
+                col_str = std::to_string(value);
             } else if (col.type == TYPE_FLOAT) {
-                col_str = std::to_string(*(float *)rec_buf);
+                float value;
+                std::memcpy(&value, rec_buf, sizeof(value));
+                col_str = std::to_string(value);
             } else if (col.type == TYPE_STRING) {
                 col_str = std::string((char *)rec_buf, col.len);
                 col_str.resize(strlen(col_str.c_str()));

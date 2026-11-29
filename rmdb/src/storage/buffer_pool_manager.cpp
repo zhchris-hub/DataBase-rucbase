@@ -219,12 +219,13 @@ bool BufferPoolManager::delete_page(PageId page_id) {
     {
         disk_manager_->write_page(page_id.fd, page_id.page_no, page->data_, PAGE_SIZE);
     }  
+    replacer_->pin(it->second);
     free_list_.push_back(it->second);
     page_table_.erase(page_id);
     page->reset_memory();
     page->pin_count_ = 0;
     page->is_dirty_ = false;
-    page->id_.page_no = INVALID_PAGE_ID;
+    page->id_ = {INVALID_PAGE_ID, INVALID_PAGE_ID};
 
     return true;
 }
@@ -245,5 +246,24 @@ void BufferPoolManager::flush_all_pages(int fd) {
         Page *buf_page = &pages_[frame_id];
         disk_manager_->write_page(pid.fd, pid.page_no, buf_page->data_, PAGE_SIZE);
         buf_page->is_dirty_ = false;
+    }
+}
+
+void BufferPoolManager::discard_file_pages(int fd) {
+    std::scoped_lock lock{latch_};
+    for (const auto &entry : page_table_) {
+        if (entry.first.fd == fd && pages_[entry.second].pin_count_ != 0)
+            throw InternalError("Cannot discard a pinned page");
+    }
+    for (auto it = page_table_.begin(); it != page_table_.end();) {
+        if (it->first.fd != fd) { ++it; continue; }
+        const frame_id_t frame = it->second;
+        replacer_->pin(frame);
+        pages_[frame].reset_memory();
+        pages_[frame].id_ = {INVALID_PAGE_ID, INVALID_PAGE_ID};
+        pages_[frame].pin_count_ = 0;
+        pages_[frame].is_dirty_ = false;
+        free_list_.push_back(frame);
+        it = page_table_.erase(it);
     }
 }

@@ -26,6 +26,8 @@ enum SvCompOp {
     SV_OP_EQ, SV_OP_NE, SV_OP_LT, SV_OP_GT, SV_OP_LE, SV_OP_GE
 };
 
+enum class AggregateKind { None, Count, Sum, Avg, Max, Min };
+
 enum OrderByDir {
     OrderBy_DEFAULT,
     OrderBy_ASC,
@@ -146,6 +148,8 @@ struct BoolLit : public Value {
 struct Col : public Expr {
     std::string tab_name;
     std::string col_name;
+    AggregateKind aggregate = AggregateKind::None;
+    std::string alias;
 
     Col(std::string tab_name_, std::string col_name_) :
             tab_name(std::move(tab_name_)), col_name(std::move(col_name_)) {}
@@ -219,6 +223,7 @@ struct SelectStmt : public TreeNode {
     std::vector<std::string> tabs;
     std::vector<std::shared_ptr<BinaryExpr>> conds;
     std::vector<std::shared_ptr<JoinExpr>> jointree;
+    std::vector<std::shared_ptr<Col>> group_by;
 
     
     bool has_sort;
@@ -228,9 +233,10 @@ struct SelectStmt : public TreeNode {
     SelectStmt(std::vector<std::shared_ptr<Col>> cols_,
                std::vector<std::string> tabs_,
                std::vector<std::shared_ptr<BinaryExpr>> conds_,
-               std::shared_ptr<OrderBy> order_) :
-            cols(std::move(cols_)), tabs(std::move(tabs_)), conds(std::move(conds_)), 
-            order(std::move(order_)) {
+               std::shared_ptr<OrderBy> order_,
+               std::vector<std::shared_ptr<Col>> group_by_ = {}) :
+            cols(std::move(cols_)), tabs(std::move(tabs_)), conds(std::move(conds_)),
+            group_by(std::move(group_by_)), order(std::move(order_)) {
                 has_sort = (bool)order;
             }
 };
@@ -246,16 +252,17 @@ struct SetStmt : public TreeNode {
 
 // Semantic value
 struct SemValue {
-    int sv_int;
-    float sv_float;
+    int sv_int = 0;
+    float sv_float = 0;
     std::string sv_str;
-    bool sv_bool;
-    OrderByDir sv_orderby_dir;
+    bool sv_bool = false;
+    OrderByDir sv_orderby_dir = OrderBy_DEFAULT;
+    AggregateKind sv_aggregate = AggregateKind::None;
     std::vector<std::string> sv_strs;
 
     std::shared_ptr<TreeNode> sv_node;
 
-    SvCompOp sv_comp_op;
+    SvCompOp sv_comp_op = SV_OP_EQ;
 
     std::shared_ptr<TypeLen> sv_type_len;
 
@@ -278,7 +285,7 @@ struct SemValue {
 
     std::shared_ptr<OrderBy> sv_orderby;
 
-    SetKnobType sv_setKnobType;
+    SetKnobType sv_setKnobType = EnableNestLoop;
 };
 
 extern std::shared_ptr<ast::TreeNode> parse_tree;

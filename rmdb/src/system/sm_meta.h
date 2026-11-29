@@ -55,6 +55,7 @@ struct IndexMeta {
     }
 
     friend std::istream &operator>>(std::istream &is, IndexMeta &index) {
+        index.cols.clear();
         is >> index.tab_name >> index.col_tot_len >> index.col_num;
         for(int i = 0; i < index.col_num; ++i) {
             ColMeta col;
@@ -73,10 +74,8 @@ struct TabMeta {
 
     TabMeta(){}
 
-    TabMeta(const TabMeta &other) {
-        name = other.name;
-        for(auto col : other.cols) cols.push_back(col);
-    }
+    TabMeta(const TabMeta &other) = default;
+    TabMeta& operator=(const TabMeta &other) = default;
 
     /* 判断当前表中是否存在名为col_name的字段 */
     bool is_col(const std::string &col_name) const {
@@ -138,6 +137,8 @@ struct TabMeta {
 
     friend std::istream &operator>>(std::istream &is, TabMeta &tab) {
         size_t n;
+        tab.cols.clear();
+        tab.indexes.clear();
         is >> tab.name >> n;
         for (size_t i = 0; i < n; i++) {
             ColMeta col;
@@ -194,6 +195,7 @@ class DbMeta {
 
     friend std::istream &operator>>(std::istream &is, DbMeta &db_meta) {
         size_t n;
+        db_meta.tabs_.clear();
         is >> db_meta.name_ >> n;
         for (size_t i = 0; i < n; i++) {
             TabMeta tab;

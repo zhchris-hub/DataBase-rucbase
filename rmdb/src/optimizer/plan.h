@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include <string>
 #include <vector>
 #include "parser/ast.h"
+#include "aggregate_defs.h"
 
 #include "parser/parser.h"
 
@@ -42,7 +43,8 @@ typedef enum PlanTag{
     T_NestLoop,
     T_SortMerge,    // sort merge join
     T_Sort,
-    T_Projection
+    T_Projection,
+    T_Aggregate
 } PlanTag;
 
 // 查询执行计划
@@ -104,16 +106,33 @@ class JoinPlan : public Plan
 class ProjectionPlan : public Plan
 {
     public:
-        ProjectionPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<TabCol> sel_cols)
+        ProjectionPlan(PlanTag tag, std::shared_ptr<Plan> subplan, std::vector<TabCol> sel_cols,
+                       std::vector<TabCol> output_cols = {})
         {
             Plan::tag = tag;
             subplan_ = std::move(subplan);
             sel_cols_ = std::move(sel_cols);
+            output_cols_ = output_cols.empty() ? sel_cols_ : std::move(output_cols);
         }
         ~ProjectionPlan(){}
         std::shared_ptr<Plan> subplan_;
         std::vector<TabCol> sel_cols_;
+        std::vector<TabCol> output_cols_;
         
+};
+
+class AggregatePlan : public Plan {
+public:
+    std::shared_ptr<Plan> subplan_;
+    std::vector<TabCol> group_by_;
+    std::vector<AggregateSpec> aggregates_;
+
+    AggregatePlan(std::shared_ptr<Plan> subplan, std::vector<TabCol> group_by,
+                  std::vector<AggregateSpec> aggregates)
+        : subplan_(std::move(subplan)), group_by_(std::move(group_by)),
+          aggregates_(std::move(aggregates)) {
+        tag = T_Aggregate;
+    }
 };
 
 class SortPlan : public Plan

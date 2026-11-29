@@ -11,6 +11,9 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include "defs.h"
+#include <algorithm>
+#include <vector>
+#include <utility>
 #include "storage/buffer_pool_manager.h"
 
 constexpr int RM_NO_PAGE = -1;
@@ -46,59 +49,47 @@ struct RmPageHdr {
 
 /* 表中的记录 */
 struct RmRecord {
-    char* data;  // 记录的数据
-    int size;    // 记录的大小
-    bool allocated_ = false;    // 是否已经为数据分配空间
+    char *data{nullptr};
+    int size{0};
+    bool allocated_{false};
+    std::vector<int> null_offsets;
 
     RmRecord() = default;
-
-    RmRecord(const RmRecord& other) {
-        size = other.size;
-        data = new char[size];
-        memcpy(data, other.data, size);
-        allocated_ = true;
-    };
-
-
-    RmRecord &operator=(const RmRecord& other) {
-        size = other.size;
-        data = new char[size];
-        memcpy(data, other.data, size);
-        allocated_ = true;
+    explicit RmRecord(int size_) : size(size_), allocated_(true) {
+        if (size < 0) throw InvalidRecordSizeError(size);
+        data = new char[size]{};
+    }
+    RmRecord(int size_, const char *data_) : RmRecord(size_) {
+        if (size != 0) std::memcpy(data, data_, size);
+    }
+    RmRecord(const RmRecord &other) : RmRecord(other.size, other.data) {
+        null_offsets = other.null_offsets;
+    }
+    RmRecord(RmRecord &&other) noexcept
+        : data(other.data), size(other.size), allocated_(other.allocated_),
+          null_offsets(std::move(other.null_offsets)) {
+        other.data = nullptr;
+        other.size = 0;
+        other.allocated_ = false;
+    }
+    RmRecord &operator=(RmRecord other) {
+        std::swap(data, other.data);
+        std::swap(size, other.size);
+        std::swap(allocated_, other.allocated_);
+        null_offsets.swap(other.null_offsets);
         return *this;
-    };
-
-    RmRecord(int size_) {
-        size = size_;
-        data = new char[size_];
-        allocated_ = true;
     }
-
-    RmRecord(int size_, char* data_) {
-        size = size_;
-        data = new char[size_];
-        memcpy(data, data_, size_);
-        allocated_ = true;
+    void SetData(const char *value) { if (size != 0) std::memcpy(data, value, size); }
+    void Deserialize(const char *value) {
+        int record_size;
+        std::memcpy(&record_size, value, sizeof(record_size));
+        *this = RmRecord(record_size, value + sizeof(record_size));
     }
-
-    void SetData(char* data_) {
-        memcpy(data, data_, size);
+    bool is_null(int offset) const {
+        return std::find(null_offsets.begin(), null_offsets.end(), offset) != null_offsets.end();
     }
-
-    void Deserialize(const char* data_) {
-        size = *reinterpret_cast<const int*>(data_);
-        if(allocated_) {
-            delete[] data;
-        }
-        data = new char[size];
-        memcpy(data, data_ + sizeof(int), size);
+    void set_null(int offset) {
+        if (!is_null(offset)) null_offsets.push_back(offset);
     }
-
-    ~RmRecord() {
-        if(allocated_) {
-            delete[] data;
-        }
-        allocated_ = false;
-        data = nullptr;
-    }
+    ~RmRecord() { if (allocated_) delete[] data; }
 };

@@ -19,6 +19,7 @@ See the Mulan PSL v2 for more details. */
 #include "parser/parser.h"
 #include "system/sm.h"
 #include "common/common.h"
+#include "optimizer/aggregate_defs.h"
 
 class Query{
     public:
@@ -34,6 +35,11 @@ class Query{
     std::vector<SetClause> set_clauses;
     //insert 的values值
     std::vector<Value> values;
+    bool is_aggregate = false;
+    std::vector<TabCol> group_by;
+    std::vector<AggregateSpec> aggregates;
+    std::vector<TabCol> output_cols;
+    TabCol order_col;
 
     Query(){}
 
@@ -50,6 +56,7 @@ public:
     std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
 
 private:
+    void analyze_select(const std::shared_ptr<ast::SelectStmt> &stmt, Query &query);
     // 校验列是否存在，若未指定表名则自动推断并补全
     TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
     // 获取指定表名列表中所有表的全部列元数据，拼接到 all_cols 中

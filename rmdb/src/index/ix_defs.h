@@ -100,7 +100,12 @@ public:
         offset += sizeof(page_id_t);
         col_num_ = *reinterpret_cast<const int*>(src + offset);
         offset += sizeof(int);
-        std::cout << col_num_ << "\n";
+        if (col_num_ <= 0 || col_num_ > IX_MAX_COL_LEN ||
+            tot_len_ != static_cast<int>(sizeof(int) * (10 + 2 * col_num_)) || tot_len_ > PAGE_SIZE) {
+            throw InternalError("Invalid index file header");
+        }
+        col_types_.clear();
+        col_lens_.clear();
         for(int i = 0; i < col_num_; ++i) {
             // col_types_[i] = *reinterpret_cast<const ColType*>(src + offset);
             ColType type = *reinterpret_cast<const ColType*>(src + offset);
@@ -123,7 +128,11 @@ public:
         offset += sizeof(page_id_t);
         last_leaf_ = *reinterpret_cast<const page_id_t*>(src + offset);
         offset += sizeof(page_id_t);
-        assert(offset == tot_len_);
+        if (offset != tot_len_ || num_pages_ < IX_INIT_NUM_PAGES || col_tot_len_ <= 0 ||
+            col_tot_len_ > IX_MAX_COL_LEN || btree_order_ < 3 ||
+            keys_size_ < (btree_order_ + 1) * col_tot_len_) {
+            throw InternalError("Invalid index file header");
+        }
     }
 };
 

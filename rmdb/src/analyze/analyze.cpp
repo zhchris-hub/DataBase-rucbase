@@ -9,6 +9,32 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #include "analyze.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+void coerce_assignment(Value &value, const ColMeta &column) {
+    if (column.type == TYPE_FLOAT && value.type == TYPE_INT) {
+        value.set_float(static_cast<float>(value.int_val));
+    } else if (column.type == TYPE_INT && value.type == TYPE_FLOAT) {
+        double truncated = std::trunc(static_cast<double>(value.float_val));
+        if (!std::isfinite(truncated) || truncated < std::numeric_limits<int>::min() ||
+            truncated > std::numeric_limits<int>::max()) {
+            throw RMDBError("Numeric value exceeds INT range");
+        }
+        value.set_int(static_cast<int>(truncated));
+    }
+    if (column.type != value.type) {
+        throw IncompatibleTypeError(coltype2str(column.type), coltype2str(value.type));
+    }
+    if (value.type == TYPE_STRING && value.str_val.size() > static_cast<size_t>(column.len)) {
+        throw StringOverflowError();
+    }
+}
+
+}  // namespace
 
 /**
  * @description: 分析器，进行语义分析和查询重写，需要检查不符合语义规定的部分
@@ -20,40 +46,8 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
     std::shared_ptr<Query> query = std::make_shared<Query>();
     if (auto x = std::dynamic_pointer_cast<ast::SelectStmt>(parse))
     {
-        // 处理表名
-        query->tables = std::move(x->tabs);
-        /** TODO: 检查表是否存在 */
-        for(auto &tab_name : query->tables){
-            if(!sm_manager_->db_.is_table(tab_name)){
-                throw TableNotFoundError(tab_name);
-            }
-        }
-
-        // 处理target list，再target list中添加上表名，例如 a.id
-        for (auto &sv_sel_col : x->cols) {
-            TabCol sel_col = {.tab_name = sv_sel_col->tab_name, .col_name = sv_sel_col->col_name};
-            query->cols.push_back(sel_col);
-        }
-        
-        std::vector<ColMeta> all_cols;
-        get_all_cols(query->tables, all_cols);
-        if (query->cols.empty()) {
-            // select all columns
-            for (auto &col : all_cols) {
-                TabCol sel_col = {.tab_name = col.tab_name, .col_name = col.name};
-                query->cols.push_back(sel_col);
-            }
-        } else {
-            // infer table name from column name
-            for (auto &sel_col : query->cols) {
-                sel_col = check_column(all_cols, sel_col);  // 列元数据校验
-            }
-        }
-        //处理where条件
-        get_clause(x->conds, query->conds);
-        check_clause(query->tables, query->conds);
+        analyze_select(x, *query);
     } else if (auto x = std::dynamic_pointer_cast<ast::UpdateStmt>(parse)) {
-        /** TODO: */
         if(!sm_manager_->db_.is_table(x->tab_name)){
             throw TableNotFoundError(x->tab_name);
         }
@@ -66,19 +60,8 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
             clause.lhs = {.tab_name = x->tab_name, .col_name = sv_set->col_name};
             auto col = tab.get_col(sv_set->col_name);  // 列不存在会抛 ColumnNotFoundError
             clause.rhs = convert_sv_value(sv_set->val);
-            // int → float 隐式提升（安全，不丢精度）
-            if (col->type == TYPE_FLOAT && clause.rhs.type == TYPE_INT) {
-                clause.rhs.set_float((float)clause.rhs.int_val);
-            }else if(col->type == TYPE_INT && clause.rhs.type == TYPE_FLOAT){
-                clause.rhs.set_int((int)clause.rhs.float_val);
-            }
-            if(clause.rhs.type == TYPE_STRING && (int)clause.rhs.str_val.size() > col->len ){
-                throw StringOverflowError();
-            }
+            coerce_assignment(clause.rhs, *col);
             clause.rhs.init_raw(col->len);
-            if (col->type != clause.rhs.type) {
-                throw IncompatibleTypeError(coltype2str(col->type), coltype2str(clause.rhs.type));
-            }
             query->set_clauses.push_back(clause);
         }
 
@@ -103,23 +86,7 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
         {
             Value val = convert_sv_value(x->vals[i]);
             const ColMeta &col = tab.cols[i];
-            // int → float 补零
-            if(col.type == TYPE_FLOAT && val.type == TYPE_INT){
-                val.set_float(float(val.int_val));      // 90 → 90.0
-            }
-            // float → int 截断
-            else if(col.type == TYPE_INT && val.type == TYPE_FLOAT){
-                val.set_int((int)val.float_val);        // 90.7 → 90
-            }
-            // 继续类型检查
-            if(col.type != val.type){
-                throw IncompatibleTypeError(coltype2str(col.type), coltype2str(val.type));
-            }
-            // 字符串溢出检查
-            if(val.type == TYPE_STRING && (int)val.str_val.size() > col.len ){
-                throw StringOverflowError();
-            }
-
+            coerce_assignment(val, col);
             query->values.push_back(std::move(val));
         }
     } else {
@@ -127,6 +94,121 @@ std::shared_ptr<Query> Analyze::do_analyze(std::shared_ptr<ast::TreeNode> parse)
     }
     query->parse = std::move(parse);
     return query;
+}
+
+
+void Analyze::analyze_select(const std::shared_ptr<ast::SelectStmt> &stmt, Query &query) {
+    query.tables = stmt->tabs;
+    for (const auto &name : query.tables) {
+        if (!sm_manager_->db_.is_table(name)) throw TableNotFoundError(name);
+    }
+    std::vector<ColMeta> all_cols;
+    get_all_cols(query.tables, all_cols);
+    const auto same_col = [](const TabCol &a, const TabCol &b) {
+        return a.tab_name == b.tab_name && a.col_name == b.col_name;
+    };
+    for (const auto &col : stmt->group_by) {
+        TabCol resolved = check_column(all_cols, {col->tab_name, col->col_name});
+        if (std::none_of(query.group_by.begin(), query.group_by.end(),
+                         [&](const TabCol &other) { return same_col(resolved, other); })) {
+            query.group_by.push_back(resolved);
+        }
+    }
+    query.is_aggregate = !query.group_by.empty() ||
+        std::any_of(stmt->cols.begin(), stmt->cols.end(), [](const auto &col) {
+            return col->aggregate != ast::AggregateKind::None;
+        });
+
+    auto selected = stmt->cols;
+    if (selected.empty()) {
+        for (const auto &col : all_cols) {
+            selected.push_back(std::make_shared<ast::Col>(col.tab_name, col.name));
+        }
+    }
+    auto resolve_aggregate = [&](const std::shared_ptr<ast::Col> &item) {
+        AggregateSpec spec;
+        spec.kind = item->aggregate;
+        spec.count_star = item->col_name == "*";
+        if (spec.count_star) {
+            if (spec.kind != ast::AggregateKind::Count) {
+                throw RMDBError("Only COUNT accepts '*'");
+            }
+        } else {
+            spec.input = check_column(all_cols, {item->tab_name, item->col_name});
+            const auto &col = *sm_manager_->db_.get_table(spec.input.tab_name).get_col(spec.input.col_name);
+            spec.input_type = col.type;
+            spec.output_type = col.type;
+            spec.output_len = col.len;
+            if ((spec.kind == ast::AggregateKind::Sum || spec.kind == ast::AggregateKind::Avg) &&
+                col.type == TYPE_STRING) {
+                throw RMDBError("SUM and AVG require a numeric column");
+            }
+        }
+        if (spec.kind == ast::AggregateKind::Count) {
+            spec.output_type = TYPE_INT;
+            spec.output_len = sizeof(int);
+        } else if (spec.kind == ast::AggregateKind::Avg) {
+            spec.output_type = TYPE_FLOAT;
+            spec.output_len = sizeof(float);
+        }
+        return spec;
+    };
+
+    for (const auto &item : selected) {
+        TabCol source;
+        std::string caption = item->col_name;
+        if (item->aggregate == ast::AggregateKind::None) {
+            source = check_column(all_cols, {item->tab_name, item->col_name});
+            if (query.is_aggregate && std::none_of(query.group_by.begin(), query.group_by.end(),
+                [&](const TabCol &group) { return same_col(group, source); })) {
+                throw RMDBError("Selected column must appear in GROUP BY: " + source.col_name);
+            }
+        } else {
+            AggregateSpec spec = resolve_aggregate(item);
+            spec.output = {"__aggregate", "a" + std::to_string(query.aggregates.size())};
+            source = spec.output;
+            query.aggregates.push_back(spec);
+            std::string argument = item->tab_name.empty() ? item->col_name :
+                                   item->tab_name + "." + item->col_name;
+            caption = aggregate_name(item->aggregate) + "(" + argument + ")";
+        }
+        query.cols.push_back(source);
+        query.output_cols.push_back({"", item->alias.empty() ? caption : item->alias});
+    }
+
+    get_clause(stmt->conds, query.conds);
+    check_clause(query.tables, query.conds);
+    if (!stmt->has_sort) return;
+    const auto &order = stmt->order->cols;
+    if (order->aggregate != ast::AggregateKind::None) {
+        if (!query.is_aggregate) throw RMDBError("ORDER BY aggregate must appear in SELECT");
+        AggregateSpec target = resolve_aggregate(order);
+        auto found = std::find_if(query.aggregates.begin(), query.aggregates.end(), [&](const auto &spec) {
+            return spec.kind == target.kind && spec.count_star == target.count_star &&
+                   (spec.count_star || same_col(spec.input, target.input));
+        });
+        if (found == query.aggregates.end()) throw RMDBError("ORDER BY aggregate must appear in SELECT");
+        query.order_col = found->output;
+        return;
+    }
+    int alias_index = -1;
+    if (order->tab_name.empty()) {
+        for (size_t i = 0; i < selected.size(); ++i) {
+            if (!selected[i]->alias.empty() && selected[i]->alias == order->col_name) {
+                if (alias_index >= 0) throw AmbiguousColumnError(order->col_name);
+                alias_index = static_cast<int>(i);
+            }
+        }
+    }
+    if (alias_index >= 0) {
+        query.order_col = query.cols[alias_index];
+    } else {
+        query.order_col = check_column(all_cols, {order->tab_name, order->col_name});
+        if (query.is_aggregate && std::none_of(query.group_by.begin(), query.group_by.end(),
+            [&](const TabCol &group) { return same_col(group, query.order_col); })) {
+            throw RMDBError("ORDER BY column must appear in GROUP BY");
+        }
+    }
 }
 
 
@@ -147,7 +229,6 @@ TabCol Analyze::check_column(const std::vector<ColMeta> &all_cols, TabCol target
         }
         target.tab_name = tab_name;
     } else {
-        /** TODO: Make sure target column exists */
         bool found = false;
         for (auto &col : all_cols) {
             if (col.tab_name == target.tab_name && col.name == target.col_name) {
@@ -207,7 +288,6 @@ void Analyze::check_clause(const std::vector<std::string> &tab_names, std::vecto
             if (lhs_type == TYPE_FLOAT && cond.rhs_val.type == TYPE_INT) {
                 cond.rhs_val.set_float((float)cond.rhs_val.int_val);
             }
-            cond.rhs_val.init_raw(lhs_col->len);
             rhs_type = cond.rhs_val.type;
         } else {
             TabMeta &rhs_tab = sm_manager_->db_.get_table(cond.rhs_col.tab_name);
@@ -217,6 +297,7 @@ void Analyze::check_clause(const std::vector<std::string> &tab_names, std::vecto
         if (lhs_type != rhs_type) {
             throw IncompatibleTypeError(coltype2str(lhs_type), coltype2str(rhs_type));
         }
+        if (cond.is_rhs_val) cond.rhs_val.init_raw(lhs_col->len);
     }
 }
 
@@ -226,6 +307,7 @@ Value Analyze::convert_sv_value(const std::shared_ptr<ast::Value> &sv_val) {
     if (auto int_lit = std::dynamic_pointer_cast<ast::IntLit>(sv_val)) {
         val.set_int(int_lit->val);
     } else if (auto float_lit = std::dynamic_pointer_cast<ast::FloatLit>(sv_val)) {
+        if (!std::isfinite(float_lit->val)) throw RMDBError("Numeric value exceeds FLOAT range");
         val.set_float(float_lit->val);
     } else if (auto str_lit = std::dynamic_pointer_cast<ast::StringLit>(sv_val)) {
         val.set_str(str_lit->val);

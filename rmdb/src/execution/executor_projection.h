@@ -50,6 +50,7 @@ class ProjectionExecutor : public AbstractExecutor {
     std::unique_ptr<RmRecord> Next() override {
         //从子算子中拿到完整记录
         auto prev_record = prev_->Next();
+        if (!prev_record) return nullptr;
         //构建新记录（只包含投影）
         auto proj_record = std::make_unique<RmRecord>(len_);
         //遍历sel_idxs_,把旧记录拷贝到新记录里
@@ -57,6 +58,7 @@ class ProjectionExecutor : public AbstractExecutor {
             auto &prev_col = prev_->cols()[sel_idxs_[i]];
             auto &proj_col = cols_[i];
             memcpy(proj_record->data + proj_col.offset, prev_record->data + prev_col.offset, prev_col.len);
+            if (prev_record->is_null(prev_col.offset)) proj_record->set_null(proj_col.offset);
         }
         return proj_record;
     }   

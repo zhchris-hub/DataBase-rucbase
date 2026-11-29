@@ -25,6 +25,7 @@ using namespace ast;
 WHERE UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN EXIT HELP TXN_BEGIN TXN_COMMIT TXN_ABORT TXN_ROLLBACK ORDER_BY ENABLE_NESTLOOP ENABLE_SORTMERGE
 // non-keywords
 %token LEQ NEQ GEQ T_EOF
+%token GROUP AS COUNT SUM AVG MAX MIN
 
 // type-specific tokens
 %token <sv_str> IDENTIFIER VALUE_STRING
@@ -41,10 +42,11 @@ WHERE UPDATE SET SELECT INT CHAR FLOAT INDEX AND JOIN EXIT HELP TXN_BEGIN TXN_CO
 %type <sv_expr> expr
 %type <sv_val> value
 %type <sv_vals> valueList
-%type <sv_str> tbName colName
+%type <sv_str> tbName colName opt_alias
 %type <sv_strs> tableList colNameList
-%type <sv_col> col
-%type <sv_cols> colList selector
+%type <sv_col> col select_item aggregate_expr
+%type <sv_cols> colList selector select_list opt_group_clause
+%type <sv_aggregate> aggregate_name
 %type <sv_set_clause> setClause
 %type <sv_set_clauses> setClauses
 %type <sv_cond> condition
@@ -154,9 +156,9 @@ dml:
     {
         $$ = std::make_shared<UpdateStmt>($2, $4, $5);
     }
-    |   SELECT selector FROM tableList optWhereClause opt_order_clause
+    |   SELECT selector FROM tableList optWhereClause opt_group_clause opt_order_clause
     {
-        $$ = std::make_shared<SelectStmt>($2, $4, $5, $6);
+        $$ = std::make_shared<SelectStmt>($2, $4, $5, $7, $6);
     }
     ;
 
@@ -242,7 +244,7 @@ condition:
     ;
 
 optWhereClause:
-        /* epsilon */ { /* ignore*/ }
+        /* epsilon */ { $$ = {}; }
     |   WHERE whereClause
     {
         $$ = $2;
@@ -343,7 +345,43 @@ selector:
     {
         $$ = {};
     }
-    |   colList
+    |   select_list
+    ;
+
+select_list:
+        select_item { $$ = {$1}; }
+    |   select_list ',' select_item { $$.push_back($3); }
+    ;
+
+select_item:
+        col opt_alias { $$ = $1; $$->alias = $2; }
+    |   aggregate_expr opt_alias { $$ = $1; $$->alias = $2; }
+    ;
+
+opt_alias:
+        /* epsilon */ { $$ = ""; }
+    |   AS IDENTIFIER { $$ = $2; }
+    ;
+
+aggregate_name:
+        COUNT { $$ = AggregateKind::Count; }
+    |   SUM { $$ = AggregateKind::Sum; }
+    |   AVG { $$ = AggregateKind::Avg; }
+    |   MAX { $$ = AggregateKind::Max; }
+    |   MIN { $$ = AggregateKind::Min; }
+    ;
+
+aggregate_expr:
+        aggregate_name '(' col ')' { $$ = $3; $$->aggregate = $1; }
+    |   aggregate_name '(' '*' ')' {
+            $$ = std::make_shared<Col>("", "*");
+            $$->aggregate = $1;
+        }
+    ;
+
+opt_group_clause:
+        /* epsilon */ { $$ = {}; }
+    |   GROUP BY colList { $$ = $3; }
     ;
 
 tableList:
@@ -366,7 +404,7 @@ opt_order_clause:
     { 
         $$ = $3; 
     }
-    |   /* epsilon */ { /* ignore*/ }
+    |   /* epsilon */ { $$ = nullptr; }
     ;
 
 order_clause:
@@ -374,6 +412,7 @@ order_clause:
     { 
         $$ = std::make_shared<OrderBy>($1, $2);
     }
+    | aggregate_expr opt_asc_desc { $$ = std::make_shared<OrderBy>($1, $2); }
     ;   
 
 opt_asc_desc:

@@ -16,6 +16,8 @@ See the Mulan PSL v2 for more details. */
 
 #include <atomic>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -26,11 +28,13 @@ See the Mulan PSL v2 for more details. */
 /**
  * @description: DiskManager的作用主要是根据上层的需要对磁盘文件进行操作
  */
+class LogManager;
+
 class DiskManager {
    public:
     explicit DiskManager();
 
-    ~DiskManager() = default;
+    ~DiskManager();
 
     void write_page(int fd, page_id_t page_no, const char *offset, int num_bytes);
 
@@ -69,6 +73,14 @@ class DiskManager {
 
     void write_log(char *log_data, int size);
 
+    void sync_file(int fd);
+    void sync_log();
+    void truncate_log(int size);
+    void close_log();
+    void set_before_page_write(std::function<void()> callback) { before_page_write_ = std::move(callback); }
+    void set_log_manager(LogManager *manager) { log_manager_ = manager; }
+    LogManager *get_log_manager() const { return log_manager_; }
+
     void SetLogFd(int log_fd) { log_fd_ = log_fd; }
 
     int GetLogFd() { return log_fd_; }
@@ -96,4 +108,9 @@ class DiskManager {
 
     int log_fd_ = -1;                             // WAL日志文件的文件句柄，默认为-1，代表未打开日志文件
     std::atomic<page_id_t> fd2pageno_[MAX_FD]{};  // 文件中已经分配的页面个数，初始值为0
+    std::recursive_mutex files_latch_;
+    std::mutex log_latch_;
+    std::function<void()> before_page_write_;
+    LogManager *log_manager_{nullptr};
+    void open_log_locked();
 };
