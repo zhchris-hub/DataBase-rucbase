@@ -8,12 +8,23 @@ EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
-#include "transaction/watermark.h"
+#include "watermark.h"
+#include <algorithm>
 
-
-auto Watermark::AddTxn(timestamp_t read_ts) -> void {
+void Watermark::AddTxn(timestamp_t ts) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    ++readers_[ts];
 }
-
-auto Watermark::RemoveTxn(timestamp_t read_ts) -> void {
-
+void Watermark::RemoveTxn(timestamp_t ts) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto it = readers_.find(ts);
+    if (it != readers_.end() && --it->second == 0) readers_.erase(it);
+}
+void Watermark::UpdateCommitTs(timestamp_t ts) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    commit_ts_ = std::max(commit_ts_, ts);
+}
+timestamp_t Watermark::GetWatermark() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return readers_.empty() ? commit_ts_ : readers_.begin()->first;
 }

@@ -35,6 +35,10 @@ class SmManager {
     BufferPoolManager* buffer_pool_manager_;
     RmManager* rm_manager_;
     IxManager* ix_manager_;
+    std::string db_parent_;
+
+    void refresh_index_flags(TabMeta& tab);
+    std::unique_ptr<IxIndexHandle> build_index(const std::string& tab_name, const IndexMeta& index);
 
    public:
     SmManager(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, RmManager* rm_manager,
@@ -58,11 +62,17 @@ class SmManager {
 
     void drop_db(const std::string& db_name);
 
-    void open_db(const std::string& db_name);
+    void open_db(const std::string& db_name, bool defer_indexes = false);
 
     void close_db();
 
     void flush_meta();
+
+    void flush_tables();
+
+    void rebuild_indexes();
+
+    void rebuild_indexes(const std::string& tab_name);
 
     void show_tables(Context* context);
 

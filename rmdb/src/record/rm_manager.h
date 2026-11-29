@@ -50,7 +50,10 @@ class RmManager {
 
         // 将file header写入磁盘文件（名为file name，文件描述符为fd）中的第0页
         // head page直接写入磁盘，没有经过缓冲区的NewPage，那么也就不需要FlushPage
-        disk_manager_->write_page(fd, RM_FILE_HDR_PAGE, (char *)&file_hdr, sizeof(file_hdr));
+        char header[PAGE_SIZE]{};
+        std::memcpy(header, &file_hdr, sizeof(file_hdr));
+        disk_manager_->write_page(fd, RM_FILE_HDR_PAGE, header, PAGE_SIZE);
+        disk_manager_->sync_file(fd);
         disk_manager_->close_file(fd);
     }
 
@@ -68,17 +71,22 @@ class RmManager {
      */
     std::unique_ptr<RmFileHandle> open_file(const std::string& filename) {
         int fd = disk_manager_->open_file(filename);
-        return std::make_unique<RmFileHandle>(disk_manager_, buffer_pool_manager_, fd);
+        try {
+            return std::make_unique<RmFileHandle>(disk_manager_, buffer_pool_manager_, fd);
+        } catch (...) {
+            disk_manager_->close_file(fd);
+            throw;
+        }
     }
     /**
      * @description: 关闭表的数据文件
      * @param {RmFileHandle*} file_handle 要关闭文件的句柄
      */
     void close_file(const RmFileHandle* file_handle) {
-        disk_manager_->write_page(file_handle->fd_, RM_FILE_HDR_PAGE, (char *)&file_handle->file_hdr_,
-                                  sizeof(file_handle->file_hdr_));
-        // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
+        file_handle->flush_file_header();
         buffer_pool_manager_->flush_all_pages(file_handle->fd_);
+        disk_manager_->sync_file(file_handle->fd_);
+        buffer_pool_manager_->discard_file_pages(file_handle->fd_);
         disk_manager_->close_file(file_handle->fd_);
     }
 };

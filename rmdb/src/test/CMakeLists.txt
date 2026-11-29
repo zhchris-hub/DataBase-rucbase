@@ -1,0 +1,11 @@
+foreach(name aggregation transaction mvcc recovery foundation)
+    add_executable(${name}_test ${name}_test.cpp)
+    target_link_libraries(${name}_test parser execution planner analyze storage lru_replacer record index system transaction recovery gtest_main Threads::Threads)
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/test_work/${name})
+    add_test(NAME ${name}_test COMMAND ${name}_test)
+    set_tests_properties(${name}_test PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/test_work/${name} TIMEOUT 180)
+endforeach()
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME server_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/server_test.py $<TARGET_FILE:rmdb>)
+set_tests_properties(server_test PROPERTIES TIMEOUT 120)

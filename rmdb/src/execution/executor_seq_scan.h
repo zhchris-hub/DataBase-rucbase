@@ -9,114 +9,71 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
-
-#include "execution_defs.h"
-#include "execution_manager.h"
+#include <string_view>
 #include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
+#include "transaction/transaction_helpers.h"
 
 class SeqScanExecutor : public AbstractExecutor {
-   private:
-    std::string tab_name_;              // 表的名称
-    std::vector<Condition> conds_;      // scan的条件
-    RmFileHandle *fh_;                  // 表的数据文件句柄
-    std::vector<ColMeta> cols_;         // scan后生成的记录的字段
-    size_t len_;                        // scan后生成的每条记录的长度
-    std::vector<Condition> fed_conds_;  // 同conds_，两个字段相同
-
-    Rid rid_;
-    std::unique_ptr<RecScan> scan_;     // table_iterator
-
-    SmManager *sm_manager_;
-    //条件判断函数
-    bool eval_cond(const Condition &cond, const RmRecord &record)
-    {
-        auto lhs_col = get_col(cols_, cond.lhs_col);
-        char *lhs_data = record.data + lhs_col->offset;
-        
-        char *rhs_data;
-        if(cond.is_rhs_val){
-            rhs_data = cond.rhs_val.raw->data;
-        }else{
-            auto rhs_col = get_col(cols_, cond.rhs_col);
-            rhs_data = record.data + rhs_col->offset;
-        }
-        //直接复用这个索引层ix_compare函数
-        int cmp = ix_compare(lhs_data, rhs_data, lhs_col->type, lhs_col->len);
-        
-        switch(cond.op)
-        {
-            case OP_EQ: return cmp == 0;
-            case OP_NE: return cmp != 0;
-            case OP_LT: return cmp < 0;
-            case OP_GT: return cmp > 0;
-            case OP_LE: return cmp <= 0;
-            case OP_GE: return cmp >= 0;
-            default: return false;
-        }
-    }
-
-
-    bool eval_conds(const RmRecord &record)
-    {
-        for(auto &cond : conds_)
-        {
-            if(!eval_cond(cond, record))
-            {
-                return false;
+    SmManager *sm_;
+    std::string table_;
+    std::vector<Condition> conditions_;
+    std::vector<ColMeta> columns_;
+    std::vector<TransactionManager::VisibleRow> rows_;
+    size_t position_ = 0;
+    size_t length_ = 0;
+    Rid current_{INVALID_PAGE_ID, -1};
+    bool matches(const RmRecord &record) {
+        for (const auto &cond : conditions_) {
+            auto lhs = get_col(columns_, cond.lhs_col);
+            if (record.is_null(lhs->offset)) return false;
+            const char *rhs;
+            int rhs_length = lhs->len;
+            if (cond.is_rhs_val) rhs = cond.rhs_val.raw->data;
+            else {
+                auto rhs_col = get_col(columns_, cond.rhs_col);
+                if (record.is_null(rhs_col->offset)) return false;
+                rhs = record.data + rhs_col->offset;
+                rhs_length = rhs_col->len;
             }
+            int cmp;
+            if (lhs->type == TYPE_STRING) {
+                std::string_view left(record.data + lhs->offset, lhs->len), right(rhs, rhs_length);
+                while (!left.empty() && left.back() == '\0') left.remove_suffix(1);
+                while (!right.empty() && right.back() == '\0') right.remove_suffix(1);
+                cmp = left.compare(right);
+            } else cmp = ix_compare(record.data + lhs->offset, rhs, lhs->type, lhs->len);
+            bool accepted = cond.op == OP_EQ ? cmp == 0 : cond.op == OP_NE ? cmp != 0 :
+                            cond.op == OP_LT ? cmp < 0 : cond.op == OP_GT ? cmp > 0 :
+                            cond.op == OP_LE ? cmp <= 0 : cmp >= 0;
+            if (!accepted) return false;
         }
         return true;
     }
-    //找到下一条有效数据
-    void find_next_valid_tuple(){
-        while(!scan_->is_end()){
-            rid_ = scan_->rid();
-            auto record = fh_->get_record(rid_, context_);
-            if(eval_conds(*record))
-            {
-                return;
-            }
-            scan_->next();
-        }
+    void advance() {
+        while (position_ < rows_.size() && !matches(rows_[position_].second)) ++position_;
+        if (!is_end()) current_ = rows_[position_].first;
     }
-
-   public:
-    SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
-        sm_manager_ = sm_manager;
-        tab_name_ = std::move(tab_name);
-        conds_ = std::move(conds);
-        TabMeta &tab = sm_manager_->db_.get_table(tab_name_);
-        fh_ = sm_manager_->fhs_.at(tab_name_).get();
-        cols_ = tab.cols;
-        len_ = cols_.back().offset + cols_.back().len;
-
-        context_ = context;
-
-        fed_conds_ = conds_;
+public:
+    SeqScanExecutor(SmManager *sm, std::string table, std::vector<Condition> conditions, Context *ctx)
+        : sm_(sm), table_(std::move(table)), conditions_(std::move(conditions)) {
+        context_ = ctx;
+        columns_ = sm_->db_.get_table(table_).cols;
+        if (!columns_.empty()) length_ = columns_.back().offset + columns_.back().len;
     }
-
     void beginTuple() override {
-        scan_ = std::make_unique<RmScan>(fh_);
-        find_next_valid_tuple();
+        rows_ = txn_access::scan(sm_, table_, context_);
+        position_ = 0;
+        advance();
     }
-
     void nextTuple() override {
-        scan_->next();
-        find_next_valid_tuple();
+        if (!is_end()) ++position_;
+        advance();
     }
-
     std::unique_ptr<RmRecord> Next() override {
-        return fh_->get_record(rid_, context_);
+        return is_end() ? nullptr : std::make_unique<RmRecord>(rows_[position_].second);
     }
-
-    bool is_end() const override {
-        return scan_->is_end();
-    }
-    Rid &rid() override { return rid_; }
-
-    size_t tupleLen() const override { return len_; }
-    
-    const std::vector<ColMeta> &cols() const override { return cols_; }
+    bool is_end() const override { return position_ >= rows_.size(); }
+    Rid &rid() override { return current_; }
+    size_t tupleLen() const override { return length_; }
+    const std::vector<ColMeta> &cols() const override { return columns_; }
 };

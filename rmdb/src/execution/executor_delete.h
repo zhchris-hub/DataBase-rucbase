@@ -9,59 +9,20 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
-#include "execution_defs.h"
-#include "execution_manager.h"
 #include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
+#include "transaction/transaction_helpers.h"
 
 class DeleteExecutor : public AbstractExecutor {
-   private:
-    TabMeta tab_;                   // 表的元数据
-    std::vector<Condition> conds_;  // delete的条件
-    RmFileHandle *fh_;              // 表的数据文件句柄
-    std::vector<Rid> rids_;         // 需要删除的记录的位置
-    std::string tab_name_;          // 表名称
-    SmManager *sm_manager_;
-
-   public:
-    DeleteExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<Condition> conds,
-                   std::vector<Rid> rids, Context *context) {
-        sm_manager_ = sm_manager;
-        tab_name_ = tab_name;
-        tab_ = sm_manager_->db_.get_table(tab_name);
-        fh_ = sm_manager_->fhs_.at(tab_name).get();
-        conds_ = conds;
-        rids_ = rids;
-        context_ = context;
-    }
-
+    SmManager *sm_;
+    std::string table_;
+    std::vector<Rid> rids_;
+public:
+    DeleteExecutor(SmManager *sm, const std::string &table, std::vector<Condition>,
+                   std::vector<Rid> rids, Context *ctx)
+        : sm_(sm), table_(table), rids_(std::move(rids)) { context_ = ctx; }
     std::unique_ptr<RmRecord> Next() override {
-        for(auto &rid : rids_){
-            auto record = fh_->get_record(rid, context_);
-            //删除索引
-            for(size_t i = 0; i < tab_.indexes.size(); i++){
-                auto &index = tab_.indexes[i];
-                //获得索引文件句柄
-                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                char *key = new char[index.col_tot_len];
-                int offset = 0;
-                //拼装记录的key
-                for(size_t j = 0; j < index.col_num; j++)
-                {
-                    memcpy(key + offset, record->data + index.cols[j].offset, index.cols[j].len);
-                    offset += index.cols[j].len;
-                }
-                //删除索引记录及临时变量
-                ih->delete_entry(key, context_->txn_);
-                delete[] key;
-            }
-            //删除记录
-            fh_->delete_record(rid, context_);
-        }
+        for (auto rid : rids_) txn_access::erase(sm_, table_, rid, context_);
         return nullptr;
     }
-
     Rid &rid() override { return _abstract_rid; }
-
 };

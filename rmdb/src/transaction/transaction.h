@@ -66,7 +66,15 @@ class Transaction {
         thread_id_ = std::this_thread::get_id();
     }
 
-    ~Transaction() = default;
+    ~Transaction() { clear_write_set(); }
+
+    void clear_write_set() {
+        for (auto *entry : *write_set_) delete entry;
+        write_set_->clear();
+    }
+    void set_read_ts(timestamp_t ts) { read_ts_ = ts; }
+    void set_commit_ts(timestamp_t ts) { commit_ts_ = ts; }
+    std::unordered_set<std::string> touched_tables_;
 
     inline txn_id_t get_transaction_id() { return txn_id_; }
 
@@ -79,6 +87,7 @@ class Transaction {
     inline timestamp_t get_start_ts() { return start_ts_; }
 
     inline IsolationLevel get_isolation_level() { return isolation_level_; }
+    inline void set_isolation_level(IsolationLevel level) { isolation_level_ = level; }
 
     inline TransactionState get_state() { return state_; }
     inline void set_state(TransactionState state) { state_ = state; }
@@ -125,13 +134,13 @@ class Transaction {
 
 
    private:
-    bool txn_mode_;                   // 用于标识当前事务为显式事务还是单条SQL语句的隐式事务
+    bool txn_mode_ = false;                   // 用于标识当前事务为显式事务还是单条SQL语句的隐式事务
     TransactionState state_;          // 事务状态
     IsolationLevel isolation_level_;  // 事务的隔离级别，默认隔离级别为可串行化
     std::thread::id thread_id_;       // 当前事务对应的线程id
     lsn_t prev_lsn_;                  // 当前事务执行的最后一条操作对应的lsn，用于系统故障恢复
     txn_id_t txn_id_;                 // 事务的ID，唯一标识符
-    timestamp_t start_ts_;            // 事务的开始时间戳
+    timestamp_t start_ts_ = 0;            // 事务的开始时间戳
 
     std::shared_ptr<std::deque<WriteRecord *>> write_set_;  // 事务包含的所有写操作
     std::shared_ptr<std::unordered_set<LockDataId>> lock_set_;  // 事务申请的所有锁
