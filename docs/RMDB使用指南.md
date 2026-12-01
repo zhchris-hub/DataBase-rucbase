@@ -59,28 +59,26 @@ cmake --version
 
 ## 项目下载
 
-RMDB位于DB2024仓库中。
+项目仓库为 `zhchris-hub/DataBase-rucbase`。
 
 ```bash
-git clone <repository_url>
-cd rmdb-rucbase-hao
+git clone https://github.com/zhchris-hub/DataBase-rucbase.git
+cd DataBase-rucbase
 ```
 
 ---
 
 ## 编译
 
-整个系统分为服务端和客户端，需要分别进行编译。
+服务端、客户端和测试程序由同一套 CMake 配置构建。以下命令在仓库根目录执行，完整验证方法见 [功能实现与测试](功能实现与测试.md)。
 
 ### 编译服务端
 
 使用以下命令来进行服务端的编译：
 
 ```bash
-mkdir build
-cd build
-cmake .. [-DCMAKE_BUILD_TYPE=Debug]|[-DCMAKE_BUILD_TYPE=Release]  # []中为可选项
-make rmdb <-j4>|<-j8>  # 选择4或8线程编译
+cmake -S rmdb -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j4
 ```
 
 **说明**:
@@ -88,18 +86,12 @@ make rmdb <-j4>|<-j8>  # 选择4或8线程编译
 - `-DCMAKE_BUILD_TYPE=Release`: 编译发布版本（性能更好）
 - `-j4` 或 `-j8`: 使用4或8个线程并行编译，加快编译速度
 
-⚠️ **注意**: 在未完成代码之前，无法编译成功。
-
 ### 编译客户端
 
-使用以下命令来进行客户端的编译：
+上面的构建已包含客户端。也可以单独构建客户端目标：
 
 ```bash
-cd rmdb_client
-mkdir build
-cd build
-cmake .. [-DCMAKE_BUILD_TYPE=Debug]|[-DCMAKE_BUILD_TYPE=Release]
-make rmdb_client <-j4>|<-j8>  # 选择4或8线程编译
+cmake --build build --target rmdb_client -j4
 ```
 
 ---
@@ -127,11 +119,10 @@ cd build
 
 ### 启动客户端
 
-然后开启客户端，用户可以同时开启多个客户端：
+然后在另一个终端从仓库根目录开启客户端，可以同时开启多个客户端：
 
 ```bash
-cd rmdb_client/build
-./rmdb_client
+./build/bin/rmdb_client
 ```
 
 启动后会进入交互式命令行界面：
@@ -186,7 +177,7 @@ rm <table_name>.*
 
 单元测试使用 **GoogleTest** 框架。
 
-在项目的 `src/` 文件夹下包含测试示例文件 `unit_test.cpp` 文件，参赛队伍可以运行 `unit_test` 单元测试来了解单元测试流程。
+在项目的 `src/` 文件夹下包含测试示例文件 `unit_test.cpp` 文件，可以运行 `unit_test` 单元测试来了解单元测试流程。
 
 ### 运行单元测试
 
@@ -309,7 +300,7 @@ sudo apt-get install libreadline-dev
 
 ```bash
 # 完整开发流程示例
-cd rmdb-rucbase-hao
+cd DataBase-rucbase
 # 修改代码...
 cd build
 make rmdb -j8

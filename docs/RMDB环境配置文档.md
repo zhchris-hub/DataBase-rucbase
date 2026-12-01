@@ -8,7 +8,7 @@ RMDB的推荐实验环境如下：
 - **CMake**: 3.16及以上版本
 - **GCC**: 7.1及以上版本，要求支持C++17等新标准
 
-建议各参赛队伍在上述实验环境下进行代码编写和运行。
+可以在上述 Linux 环境中编译和运行项目。
 
 如果本机不是Ubuntu系统，而是Windows 10或macOS等其他系统，建议安装虚拟机进行开发，以下提供虚拟机安装的参考步骤。
 
@@ -37,7 +37,7 @@ VMware是目前流行的虚拟机运行软件，在Windows/macOS主机上均可�
 
 ## WSL 2.0 (Windows Subsystem for Linux)
 
-对于使用Windows 10/11操作系统的参赛队伍，你也可以使用WSL 2.0作为自己的Linux开发环境。
+Windows 10/11 用户也可以使用 WSL 2.0 作为 Linux 开发环境。
 
 **重要提示**: WSL开发环境默认安装为1.0版本，1.0并不能提供完整的Linux内核功能，你必须升级为WSL 2.0。
 
@@ -47,7 +47,7 @@ VMware是目前流行的虚拟机运行软件，在Windows/macOS主机上均可�
 
 1. **性能影响**: 开启WSL 2.0后，会开启hyper-v虚拟层，这样可能会导致你的PC性能略有下降（10%以内，包括磁盘IO和CPU/GPU处理速度）。
 
-2. **虚拟化软件兼容性**: 部分使用低版本VMware、VirtualBox等虚拟化软件的参赛队伍可能无法正常启动虚拟化软件，需要进行升级。
+2. **虚拟化软件兼容性**: 较旧版本的 VMware、VirtualBox 可能存在兼容性问题，无法正常启动时需要升级。
 
 3. **性能要求**: PC机性能较弱且对于日常使用性能有较高要求的同学不建议部署WSL 2.0。
 
@@ -84,7 +84,7 @@ Linux是开源的操作系统，拥有数百个发行版，其中Ubuntu是一个
 
 ### 安装依赖环境
 
-我们还需要安装RMDB的依赖环境，如gcc、cmake等。具体请参阅《Rucbase使用文档》。
+我们还需要安装RMDB的依赖环境，如gcc、cmake等。具体请参阅 [功能实现与测试](功能实现与测试.md)。
 
 ### Linux 学习资源
 
@@ -164,7 +164,8 @@ Host ubuntu-vm
 
 ```bash
 # 克隆仓库
-git clone <repository_url>
+git clone https://github.com/zhchris-hub/DataBase-rucbase.git
+cd DataBase-rucbase
 
 # 查看状态
 git status

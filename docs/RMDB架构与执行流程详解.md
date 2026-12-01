@@ -278,14 +278,6 @@ struct ColMeta {
 
 ## 六、总结
 
-**核心流程**: Parser → Planner → Portal → Executor → Storage
+**核心流程**: Parser → Analyze → Planner → Portal → Executor → Storage
 
-**题目二需要修改**:
-1. DiskManager (6个函数)
-2. TransactionManager (3个函数)
-3. SeqScanExecutor (WHERE过滤)
-4. UpdateExecutor (记录更新)
-
-详细实现请参考:
-- `RMDB核心概念与函数详解.md`
-- `题目二实施指南.md`
+理解这条链路时，可以从磁盘读写、事务管理、扫描过滤和记录更新几个模块入手。函数说明见 [核心概念与函数详解](RMDB核心概念与函数详解.md)，当前实现和验证方式见 [功能实现与测试](功能实现与测试.md)。

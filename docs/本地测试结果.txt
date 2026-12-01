@@ -61,4 +61,9 @@ Total Test time (real) =  11.39 sec
 因此上面的通过结果使用 detect_leaks=0；没有把泄漏检查记为通过。
 ASan 地址访问检查和 UBSan 未定义行为检查均保留开启，错误立即失败。
 
-验证范围是仓库自带测试和本次新增回归，没有运行比赛隐藏测评或 TPC-C 性能测评。
+验证范围是仓库自带测试和本次新增回归，尚未进行系统性能基准测试。
+
+资料整理后复验（2026-12-01）：
+重新构建 Debug，执行 ctest --test-dir build --output-on-failure -j2。
+unit_test、test_parser、aggregation_test、transaction_test、mvcc_test、
+recovery_test、foundation_test、server_test 共 8/8 通过，耗时 3.44 秒。
